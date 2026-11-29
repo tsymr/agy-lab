@@ -29,9 +29,12 @@ test('adds discovered models with an existing connection credential', context =>
     Module._load = originalLoad;
   }
 
-  const source = { id: 'existing-connection', baseUrl: 'https://example.test/v1', model: 'existing' };
-  const key = electron.safeStorage.encryptString('test-provider-key').toString('base64');
-  fs.writeFileSync(path.join(directory, 'model-connections.json'), JSON.stringify([{ ...source, key }]));
+  const [source] = connections.saveDiscoveredModels({
+    baseUrl: 'http://models.example.test:8080/v1/',
+    apiKey: 'test-provider-key',
+    models: [{ id: 'existing' }],
+  });
+  assert.equal(source.baseUrl, 'http://models.example.test:8080/v1');
   const [added] = connections.saveDiscoveredModels({
     connectionId: source.id,
     models: [{ id: 'new-model', reasoningEfforts: ['high', 'unknown', 'high'] }],
