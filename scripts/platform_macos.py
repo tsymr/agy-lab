@@ -14,6 +14,7 @@ from bundle_base import (
     replace_once, sign_item, update_file, verified_electron_archive,
 )
 from bundle_context import patch_context_cap
+from bundle_linux_server import bundle_linux_server
 from bundle_login import MACOS_LAYOUTS, patch_login
 from bundle_macos_x64 import MACOS_X64_LAYOUTS, patch_macos_x64_server
 from renderer_patch import patch_renderer
@@ -112,8 +113,12 @@ def make_launcher(staged, version, arch):
     )
 
 
-def build(source, archive, checksums, output, zh_project=None):
+def build(source, archive, checksums, output, zh_project=None, linux_server=None, ssh=True):
+    if linux_server is not None and not ssh:
+        raise RuntimeError("--linux-server is only used for SSH hosts on macOS; drop it or --no-ssh")
     source = source.resolve(strict=True)
+    if linux_server is not None:
+        linux_server = linux_server.resolve(strict=True)
     checksums = checksums.resolve(strict=True)
     output = output.resolve()
     if zh_project is not None:
@@ -162,7 +167,9 @@ def build(source, archive, checksums, output, zh_project=None):
         shutil.copy2(original_resources / "Assets.car", resources / "Assets.car")
         app_root = scratch / "app"
         run(*asar, "extract", original_resources / "app.asar", app_root)
-        install_lab(app_root, PROJECT_ROOT / "lab")
+        install_lab(app_root, PROJECT_ROOT / "lab", ssh=ssh)
+        if linux_server is not None:
+            bundle_linux_server(linux_server, version, resources, app_root)
         make_launcher(staged, version, arch)
         server = resources / "bin" / "language_server"
         if arch == "x64":
@@ -194,8 +201,16 @@ def main():
     parser.add_argument("--electron-checksums", type=Path, default=DEFAULT_CHECKSUMS)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--zh", type=Path, help="antigravity-zh checkout whose Chinese UI is built into the copy")
+    parser.add_argument(
+        "--linux-server", type=Path,
+        help="official Linux x64 language server of the same version; enables SSH hosts",
+    )
+    parser.add_argument("--no-ssh", dest="ssh", action="store_false", help="build without SSH remote hosts")
     arguments = parser.parse_args()
-    build(arguments.source, arguments.electron_archive, arguments.electron_checksums, arguments.output, arguments.zh)
+    build(
+        arguments.source, arguments.electron_archive, arguments.electron_checksums, arguments.output,
+        arguments.zh, arguments.linux_server, arguments.ssh,
+    )
 
 
 if __name__ == "__main__":

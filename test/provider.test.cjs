@@ -185,8 +185,39 @@ test('accepts HTTP and HTTPS model endpoints', () => {
 test('sends a prompt cache key only to OpenAI chat completions', async () => {
   const { requestFor } = require('../lab/provider.cjs');
   const request = { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] };
-  const official = requestFor({ model: 'm', baseUrl: 'https://api.openai.com/v1' }, request, undefined, 'k');
-  const compatible = requestFor({ model: 'm', baseUrl: 'https://example.test/v1' }, request, undefined, 'k');
+  const official = requestFor({ model: 'm', baseUrl: 'https://api.openai.com/v1' }, request, undefined, { key: 'k' });
+  const compatible = requestFor({ model: 'm', baseUrl: 'https://example.test/v1' }, request, undefined, { key: 'k' });
   assert.equal(official.prompt_cache_key, 'k');
   assert.equal(compatible.prompt_cache_key, undefined);
+});
+
+test('asks for streamed usage and reads DeepSeek cache hits', async (context) => {
+  let payload;
+  const baseUrl = await serverFor(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    payload = JSON.parse(Buffer.concat(chunks).toString());
+    sendEvents(response, [streamEvent({ content: 'ok' }, 'stop'), {
+      choices: [], usage: { prompt_tokens: 100, completion_tokens: 2, total_tokens: 102, prompt_cache_hit_tokens: 64 },
+    }, '[DONE]']);
+  }, context);
+  const chunks = [];
+  await generate({
+    connection: { baseUrl, model: 'deepseek-v4' },
+    request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    onChunk: (chunk) => chunks.push(chunk),
+  });
+  assert.deepEqual(payload.stream_options, { include_usage: true });
+  assert.equal(chunks.at(-1).usageMetadata.cachedContentTokenCount, 64);
+});
+
+test('names Lab and the conversation to third parties, and keeps the subscription headers', () => {
+  const { clientHeaders } = require('../lab/provider-wire.cjs');
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://api.x.ai/v1' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s', 'x-grok-conv-id': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'http://127.0.0.1:3425/v1' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://api.deepseek.com' }, undefined), { 'user-agent': 'agy-lab' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://chatgpt.com/backend-api/codex', authType: 'siwc' }, 'agy-lab-s'), { 'session-id': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://chatgpt.com/backend-api/codex', authType: 'siwc' }, undefined), {});
 });

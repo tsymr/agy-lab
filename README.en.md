@@ -12,7 +12,7 @@ A local experimental copy of Antigravity for macOS (Apple Silicon and Intel), Wi
 
 1. Open AGY Lab, sign in with your Google account in the main window as usual, then open **AGY Lab → Accounts & Model Connections…** (*账号与模型连接…*). On Windows and Linux, these entries live in the system tray menu; when no tray is available (such as default GNOME), right-click **Antigravity Lab → Accounts & Model Connections…** (*账号与模型连接…*) in the application launcher.
 2. Choose a connection method:
-   - **API Key**: Enter the base URL and API key of an OpenAI-compatible service and click **Fetch Models** (*获取模型*). The endpoint URL must use HTTPS; unencrypted HTTP is accepted only for localhost and private network addresses (`10.x`, `172.16–31.x`, `192.168.x`, `169.254.x`, IPv6 `fc00::/7` and `fe80::/10`, plus single-label hostnames and `.local`, `.internal`, `.home.arpa` domains), in which case keys and conversations are transmitted in plaintext over the local network. Existing connections can reuse saved credentials from the list. A service's catalog may include non-chat models; use **Test Tools** (*测试工具*) to check tool-calling compatibility.
+   - **API Key**: Enter the base URL and API key of an OpenAI-compatible service and click **Fetch Models** (*获取模型*). Local, private, and public endpoints support HTTP and HTTPS. With HTTP, keys and conversations travel over the network in plaintext. Existing connections can reuse saved credentials from the list. A service's catalog may include non-chat models; use **Test Tools** (*测试工具*) to check tool-calling compatibility. Connections use Chat Completions (`/chat/completions`) by default; if the provider supports it, switch the request format to Responses (`/responses`) in the list, effective from the next request. Official OpenAI and ChatGPT subscription connections pick the format automatically and have no such option.
    - **ChatGPT Subscription (Experimental)**: Click **Sign in with ChatGPT**, finish authorization in your browser and allow subscription sharing, then click **Fetch Subscription Models** (*获取订阅模型*). Availability depends on account eligibility, authorization, and server-side support; this connection uses shared subscription quota and does not automatically fall back to API billing when limits are reached.
 3. Select models and click **Add Selected Models** (*添加所选模型*), then restart Lab. Adding or removing connections requires a restart to refresh the model list. Added models and their reasoning levels appear in the native model picker and in the role lists under **Settings → Models → Orchestrator Settings**.
 
@@ -23,7 +23,9 @@ Third-party models can be alternated with official models in the same session, a
 ### Request Routing and Diagnostics
 
 - Only generation requests for a selected third-party model are routed to that provider. Lab reconstructs requests without copying Google headers or project metadata, though it **does send the conversation, code snippets, and tool results required for generation to the selected provider**. Google sign-in, quota checks, and requests for official models still go to Google; Lab only appends your local connections to the returned model catalog.
-- Third-party tool calls are written to the session with placeholder signatures, while provider reasoning state is retained locally by Lab for subsequent requests to the same provider. For official OpenAI API Key Responses requests, Lab keeps the cacheable prefix of the tool list and system prompt stable where applicable and represents prompt changes with delta messages. Cache hits are not guaranteed.
+- Third-party tool calls are written to the session with placeholder signatures, while provider reasoning state is retained locally by Lab for subsequent requests to the same provider. Except for the ChatGPT subscription, Lab keeps the cacheable prefix of the tool list and system prompt stable. A small change to plugins, Skills or rules is first sent after the history. When the same connection and session see the new prompt twice in a row, Lab adopts it as the opening prompt so subsequent turns can reuse the growing history without restarting. Official OpenAI Responses requests limit the callable tools with `allowed_tools`; for other providers a note names the tools unavailable at this step and moves to the opening instructions when the restriction persists, and if the model still calls one, Lab answers with an error result and lets the model continue instead of passing the call to Antigravity. Third-party Chat Completions requests ask for streamed usage, and DeepSeek's cache-hit field is recognised; xAI connections send `x-grok-conv-id` per conversation so its calls reach the same cache server where possible. Cache hits are not guaranteed.
+
+  > **Note**: Basic prompt-cache optimizations are in place for third-party APIs, but actual cache hits have not been tested yet. If you run into cache problems, please report them in an Issue. Thanks.
 - If an external request fails with a network error before receiving an HTTP response (such as a connection reset or DNS lookup failure), it retries up to 3 times (at 1, 2, and 4 second intervals). Deterministic errors such as refused redirects are not retried, nor are error HTTP statuses, failures after the response has started, or user cancellations. The final error shows the model, provider, and available failure details (such as the network error code), without automatically switching to another model.
 - **Show Cloud Request Inventory** (*显示云端请求清单*) displays request paths, status codes, and request structure statistics; the inventory does not log headers, tokens, conversation bodies, or file contents. **Export Model Diagnostics** (*导出模型诊断*) exports the model list passed from the language server to the UI. Inspect diagnostic files for model names, tool names, and other environment details before sharing them.
 
@@ -37,6 +39,7 @@ Both Google and ChatGPT allow keeping multiple accounts signed in, with one "cur
 
 - **Remember account**: After signing in through the main window, the account appears under **Google Accounts** (*Google 账号*) marked as current.
 - **Add**: Click **Add Google Account** (*添加 Google 账号*); the main window becomes signed out (with the previous account saved), allowing you to sign in to another account in the main window.
+- **Import**: Click **Import Refresh Token** (*导入 Refresh Token*) and paste the JSON exported by an Antigravity account manager (such as Cockpit Tools or Antigravity Manager), or a single refresh token starting with `1//` together with its email. Accounts whose email or token is already saved are skipped. Importing does not change the current account or contact Google; the language server exchanges the token when you switch to that account. Only tokens issued to Antigravity work; others show as signed out after switching. Not yet verified with real accounts.
 - **Switch**: Click **Switch** (*切换*) on the target account's row. The language server restarts, and the main window reloads into that account. Local conversation history is shared across all accounts.
 - **Remove**: Forgets the account locally only; it does not revoke Google authorization.
 
@@ -51,6 +54,21 @@ The current account's credentials remain managed by the language server; when sw
 - **Remove**: Signs out that account and attempts to revoke authorization; if the removed account was current, Lab switches to the next one in the list.
 
 Added subscription models are shared across all ChatGPT accounts. If accounts have different plans, a model may be unavailable on another account—run **Fetch Subscription Models** again while that account is active. The first request after switching accounts will not hit the prompt cache.
+
+## Rules and Skills Shared with the Original App
+
+On startup, Lab links the global rules file `~/.gemini/GEMINI.md` and the global Skills directories to the original app's copies, so edits on either side show up in both; conversation history stays separate by default (see the next section), and plugins and other configuration stay separate. Put global Skills in `~/.gemini/config/skills/<name>/SKILL.md`: this is where the original Antigravity reads them (`~/.gemini/skills` is linked too, but the original app does not load Skills from it). If the original app has none of these yet, Lab moves its own rules or Skills there before linking, or creates an empty Skills directory. A previous Lab copy that conflicts with the original is kept under a `*.lab-local` name. Changes take effect after restarting Lab.
+
+## Syncing Conversation History and Projects with the Original App (Optional)
+
+In **Accounts & Model Connections → Conversation History and Projects** (*账号与模型连接 → 对话记录与项目*), choose **Separate** (*独立*, the default) or **Synced** (*同步*), then restart Lab. If sync is already enabled, just restart after upgrading.
+
+- **Synced**: Lab links its conversations, conversation artifacts (`brain`), annotations, chapter titles and conversation locks (`presence`) to the directories of the same names in the original app's `~/.gemini/antigravity/`, so both apps see the same conversations. Lab's previous history is kept under `*.lab-local` names and is not merged into the original app's. The conversation summary database and index stay separate; the language server rebuilds them from the conversations directory on startup. Each app keeps its own knowledge base and sign-in state.
+- **Projects**: Both apps use `~/.gemini/config/projects/` for project menus, resources, permissions and setup scripts, including any saved “Not in Project” settings. When sync is enabled, Lab adds its existing projects by ID. Distinct projects with the same name are kept, with a numeric suffix on the Lab copy. For matching IDs, the original app's version is active; Lab keeps its pre-sync version in `config/projects.lab-local/`.
+- **Separate**: Lab restores the conversations and projects it had before syncing. Anything created or edited while synced stays in the original app's directories.
+- Do not run both apps at once while synced: they may overwrite each other's conversation list or project edits. If the original app is running when Lab opens, Lab asks you to quit it first.
+- If Lab and the original app are signed in to different Google accounts, each will see the other account's conversations once synced. A third-party model conversation continued in Lab can only switch to one of the original app's models when opened there.
+- This affects local workspaces only; WSL and SSH host history stays separate.
 
 ## Local Build
 
@@ -101,10 +119,10 @@ Currently supports 2.36.0 only. Builds with WSL support have been confirmed on W
 WSL workspaces require bundling the matching version of the official Linux x64 language server at build time. The 2.36.0 file is published at <https://storage.googleapis.com/antigravity-public/antigravity-hub/2.36.0-5596661662220288/unsigned/language_server-linux-x64>; the build verifies it against the registered SHA-256, patches it, and bundles it with Lab:
 
 ```powershell
-python scripts\build_app.py --source "$env:LOCALAPPDATA\Programs\antigravity" --wsl-server C:\path\to\language_server-linux-x64
+python scripts\build_app.py --source "$env:LOCALAPPDATA\Programs\antigravity" --linux-server C:\path\to\language_server-linux-x64
 ```
 
-The language server inside WSL also needs to reach Lab's model proxy on Windows: add `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig` (Windows 11 22H2+), run `wsl --shutdown`, and reopen Lab. When starting a WSL session, Lab probes the proxy from inside the distro (requires `bash` in the distro); if the probe fails, the WSL session still works using official Google models only, and Lab notifies you that third-party models are unavailable. Builds without `--wsl-server` cannot connect to WSL. Inside the distro, Lab uses separate `~/.agy-lab-server` and `~/.agy-lab` directories; as on Windows, global rules and Skills are symlinked to the original app's `~/.gemini` copy inside the distro. SSH remote workspaces remain unsupported.
+The language server inside WSL also needs to reach Lab's model proxy on Windows: add `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig` (Windows 11 22H2+), run `wsl --shutdown`, and reopen Lab. When starting a WSL session, Lab probes the proxy from inside the distro (requires `bash` in the distro); if the probe fails, the WSL session still works using official Google models only, and Lab notifies you that third-party models are unavailable. Builds without `--linux-server` (the old name `--wsl-server` still works) cannot connect to WSL. Inside the distro, Lab uses separate `~/.agy-lab-server` and `~/.agy-lab` directories; as on Windows, global rules and Skills are symlinked to the original app's `~/.gemini` copy inside the distro.
 
 ### Linux x64
 
@@ -133,6 +151,43 @@ To uninstall, delete the output directory and `com.local.agy-lab.desktop` mentio
 Lab and language server data reside by default in `~/.config/AGY Lab/` (or `AGY Lab/` under `$XDG_CONFIG_HOME` if set). As on other platforms, only global rules and Skills are shared via symlinks; sessions and config files are separate.
 
 Verified in a Linux x64 Xvfb session with an isolated user directory for main window launch, language server startup, Lab data directory isolation, `agy-lab://` registration, and opening the Connections window via the desktop action. Without a system keyring, the Connections window displays the weak-protection warning. Real-account sign-in and callback, third-party model handoff, and Google multi-account switching are all **unverified**.
+
+### SSH Remote Hosts (Experimental)
+
+**Not yet verified against a real host or a real account.** Lab rewrites the original app's built-in SSH remote support: the host runs Lab's patched language server in Lab's own directories, fully isolated from the original app.
+
+#### Building
+
+macOS and Windows builds need the official Linux x64 language server (shared with WSL; [2.36.0 download](https://storage.googleapis.com/antigravity-public/antigravity-hub/2.36.0-5596661662220288/unsigned/language_server-linux-x64)); the build verifies its hash, patches it, and ships it with Lab. The Linux desktop build uses its own language server and does not need this option:
+
+```sh
+python3 scripts/build_app.py --source /Applications/Antigravity.app --linux-server /path/to/language_server-linux-x64
+```
+
+If you don't need SSH, add `--no-ssh` (all three platforms): every SSH connection (new, `--ssh-host` on the command line, restored windows, automatic reconnects) is refused at the first step with an explanation; no forward is opened and no token is created. The SSH entry in the UI comes from the language server's built-in UI and still shows. On macOS, `--no-ssh` cannot be combined with `--linux-server`; on Windows, `--linux-server` is still used for WSL. macOS and Windows builds without `--linux-server` (and without `--no-ssh`) fail when connecting, at the step that uploads the language server.
+
+#### Host Requirements
+
+- Linux x64 with a POSIX `sh` and `gzip`; arm64 and Windows hosts are not supported.
+- Antigravity 2.36.0 only.
+- For third-party models, the host's sshd must allow TCP forwarding (`AllowTcpForwarding`), and the host needs `curl` or `wget`.
+
+#### Known Limitations
+
+- **The first connection uploads about 225 MB**: Lab always uploads its own language server from your computer and never downloads the original on the host; the same patch version is not uploaded again.
+- **Third-party models depend on this computer**: once third-party connections are configured, all of the host's model requests (Google's included) go through the forward to this computer. After you disconnect, agents still running on the host cannot call any model; in the original app they keep working. Without third-party connections the host talks to Google directly, as in the original app.
+- **No per-host opt-out**: as long as Lab has third-party connections, every SSH host uses the forward.
+- **A remote server that is already running keeps its route**: a server started before you added third-party connections still talks to Google directly; use Stop Server in the remote window, then reconnect.
+- **Aliases for an older running server**: a server started before this update has no forward marker, so Lab warns that it cannot confirm the forward. Connecting using the original address saves its effective configuration; aliases with the same configuration can then use the forward. You can also stop the remote server and reconnect. Servers started after the update can identify this computer's forward.
+- **When the port is taken**: if a session from before sleep still holds the port, the server started this time uses Google models only; restart the remote server once the old session is gone. If another user's process holds it, Lab gives the host a new port and token and tells you; a remote server still running cannot call any model until it restarts.
+- **Effect on commands the agents run on the host**: they inherit the uppercase `HTTP_PROXY`. curl, wget and apt ignore the uppercase variable and are unaffected; Go and Python tools fetching external plain `http://` URLs are refused (`https://` and local addresses are unaffected), so run such commands without `HTTP_PROXY`. These commands can also read the token; they already run as you.
+- **Other**: the development variables `ANTIGRAVITY_SSH_LS_VERSION` / `ANTIGRAVITY_SSH_LS_REMOTE_PATH` have no effect in Lab. Remote windows may not show the Chinese UI. The usage plugin cannot read data on the host.
+
+#### How It Works
+
+- **Directories**: on the host, Lab installs into `~/.agy-lab-hub-server`, keeps its data in `~/.agy-lab/gemini`, and stores sign-in credentials only in Lab's own location; the original app's `~/.antigravity-hub-server`, `~/.gemini`, and the account signed in there are left untouched. Global rules and Skills are symlinked to the original app's `~/.gemini` copy on the host.
+- **Token**: other users on the host can also reach the forwarded port, so each host has its own random token. The token lives only in the remote language server's `HTTP_PROXY` environment variable (readable only by you and root), never in command-line arguments; locally it is stored encrypted in `ssh-forwards.json` in Lab's data directory. This computer only accepts Cloud Code requests that carry a valid token.
+- **Check**: each time the host starts a language server, it first runs a one-time check with `curl` or `wget` to confirm the port really leads to this computer; only then does the new server use the forward.
 
 ### Optional: Chinese UI
 

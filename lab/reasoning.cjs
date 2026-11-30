@@ -8,7 +8,7 @@ const MAXIMUM = [...EXTENDED, 'max'];
 // Only real levels are listed, not the aliases a vendor maps onto them. Claude's OpenAI
 // endpoint ignores the parameter, and models older than these take no levels.
 const VENDOR_EFFORTS = [
-  [/^glm-5\.3/, ['low', 'high', 'max']],
+  [/^glm-5\.[34]/, ['low', 'high', 'max']],
   [/^glm-5\.2/, ['none', 'high', 'max']],
   [/^deepseek-(flash|v4)/, ['none', 'low', 'high', 'max']],
   [/^kimi-k3/, ['low', 'high', 'max']],
@@ -69,11 +69,23 @@ function reasoningVariants(connection) {
   ];
 }
 
-function usesOpenAIResponses(connection, request, effort) {
+const OPENAI_ORIGIN = 'https://api.openai.com';
+
+function isOfficialOpenAI(connection) {
+  return new URL(connection.baseUrl).origin === OPENAI_ORIGIN;
+}
+
+// The subscription only speaks Responses and the official API picks its format per request,
+// so only other compatible providers let the user choose.
+function wireApiChoosable(connection) {
+  return connection.authType !== 'siwc' && !isOfficialOpenAI(connection);
+}
+
+function usesResponses(connection, request, effort) {
   if (connection?.authType === 'siwc') return true;
-  const official = new URL(connection.baseUrl).origin === 'https://api.openai.com';
-  return official && knownEfforts(connection.model).length > 0 &&
+  if (!isOfficialOpenAI(connection)) return connection.wireApi === 'responses';
+  return knownEfforts(connection.model).length > 0 &&
     (effort !== undefined || request.tools?.length > 0);
 }
 
-module.exports = { effortsFor, reasoningVariants, usesOpenAIResponses };
+module.exports = { effortsFor, reasoningVariants, usesResponses, isOfficialOpenAI, wireApiChoosable };

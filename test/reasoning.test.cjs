@@ -2,13 +2,14 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { effortsFor, usesOpenAIResponses } = require('../lab/reasoning.cjs');
+const { effortsFor, usesResponses, wireApiChoosable } = require('../lab/reasoning.cjs');
 
 const efforts = model => effortsFor({ model });
 
 test('recognises the reasoning levels of each vendor by model name', () => {
   assert.deepEqual(efforts('gpt-5.4'), ['none', 'low', 'medium', 'high', 'xhigh']);
   assert.deepEqual(efforts('glm-5.3'), ['low', 'high', 'max']);
+  assert.deepEqual(efforts('zai/GLM-5.4'), ['low', 'high', 'max']);
   assert.deepEqual(efforts('zai/GLM-5.3-Flash'), ['low', 'high', 'max']);
   assert.deepEqual(efforts('glm-5.2'), ['none', 'high', 'max']);
   assert.deepEqual(efforts('deepseek-v4-pro'), ['none', 'low', 'high', 'max']);
@@ -30,8 +31,14 @@ test('prefers the user\'s levels, then the reported ones, then the model name', 
   assert.deepEqual(effortsFor({ model: 'my-local-model', effortOverride: ['low', 'high'] }), ['low', 'high']);
 });
 
-test('keeps the Responses API for official OpenAI models only', () => {
+test('uses Responses for official OpenAI models and for providers the user switched', () => {
   const request = { tools: [{}] };
-  assert.equal(usesOpenAIResponses({ model: 'gpt-5.4', baseUrl: 'https://api.openai.com/v1' }, request, 'high'), true);
-  assert.equal(usesOpenAIResponses({ model: 'glm-5.3', baseUrl: 'https://open.bigmodel.cn/api/paas/v4' }, request, 'high'), false);
+  const glm = { model: 'glm-5.3', baseUrl: 'https://open.bigmodel.cn/api/paas/v4' };
+  assert.equal(usesResponses({ model: 'gpt-5.4', baseUrl: 'https://api.openai.com/v1' }, request, 'high'), true);
+  assert.equal(usesResponses({ model: 'gpt-5.4', baseUrl: 'https://api.openai.com/v1', wireApi: 'responses' }, {}, undefined), false);
+  assert.equal(usesResponses(glm, request, 'high'), false);
+  assert.equal(usesResponses({ ...glm, wireApi: 'responses' }, {}, undefined), true);
+  assert.equal(wireApiChoosable(glm), true);
+  assert.equal(wireApiChoosable({ model: 'gpt-5.4', baseUrl: 'https://api.openai.com/v1' }), false);
+  assert.equal(wireApiChoosable({ model: 'gpt-5.4', baseUrl: 'https://chatgpt.com/backend-api/codex', authType: 'siwc' }), false);
 });

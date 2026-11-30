@@ -34,6 +34,7 @@ function fixture(t) {
   const slot = {
     value: undefined, writes: 0, removals: 0,
     payloadOf: createKeychainSlot({ service: 'test', account: 'test' }).payloadOf,
+    valueOf: createKeychainSlot({ service: 'test', account: 'test' }).valueOf,
     async read() { return this.value; },
     async write(next) { this.writes++; this.value = next; },
     async remove() { this.removals++; this.value = undefined; },
@@ -42,7 +43,10 @@ function fixture(t) {
   const restartWith = async action => { restart.count++; await restart.gate; return action(); };
   const accounts = createGoogleAccounts({ storageFile, encryption, slot, restartWith });
   const stored = () => JSON.parse(encryption.decrypt(Buffer.from(JSON.parse(fs.readFileSync(storageFile)).encrypted, 'base64')));
-  return { accounts, slot, restart, storageFile, stored, writes: () => writes };
+  const seedStore = data => fs.writeFileSync(storageFile, JSON.stringify({
+    version: 1, encrypted: encryption.encrypt(JSON.stringify(data)).toString('base64'),
+  }));
+  return { accounts, slot, restart, storageFile, stored, seedStore, writes: () => writes };
 }
 
 test('a Linux slot without Secret Service reports unsupported without touching stored accounts', async t => {
@@ -104,9 +108,9 @@ test('prepares another login and switches to the saved account through restart',
 
 test('removes non-current and current accounts without revocation', async t => {
   const { accounts, slot, restart } = fixture(t);
-  slot.value = value('a@example.test');
+  slot.value = value('a@example.test', 'first');
   await accounts.prepareAdd();
-  slot.value = value('b@example.test');
+  slot.value = value('b@example.test', 'second');
   await accounts.list();
   const current = slot.value;
   await accounts.remove('a@example.test');
@@ -210,4 +214,73 @@ test('the default Windows manager checks WSL status on every call', async t => {
   }
   active = false;
   assert.deepEqual(await defaults.list(), { supported: true, accounts: [] });
+});
+
+test('imports refresh tokens in native format without touching the slot, skipping known accounts', async t => {
+  const { accounts, slot, restart, stored } = fixture(t);
+  slot.value = value('a@example.test', 'first');
+  const result = await accounts.importAccounts([
+    { email: 'a@example.test', refreshToken: 'other' },
+    { email: 'b@example.test', refreshToken: 'first' },
+    { email: 'c@example.test', refreshToken: 'third' },
+  ]);
+  assert.deepEqual(result, { supported: true, imported: 1, skipped: 2, accounts: [
+    { email: 'a@example.test', current: true }, { email: 'c@example.test', current: false },
+  ] });
+  assert.equal(slot.writes, 0);
+  assert.equal(restart.count, 0);
+  assert.equal(stored().accounts[1].value, value('c@example.test', 'third'));
+  await accounts.switchTo('c@example.test');
+  assert.equal(slot.value, value('c@example.test', 'third'));
+});
+
+test('renames an imported account to the email the language server writes for the same refresh token', async t => {
+  const { accounts, slot, stored } = fixture(t);
+  await accounts.importAccounts([{ email: 'typed@example.test', refreshToken: 'shared' }]);
+  await accounts.switchTo('typed@example.test');
+  slot.value = value('real@example.test', 'shared');
+  assert.deepEqual((await accounts.list()).accounts, [{ email: 'real@example.test', current: true }]);
+  assert.deepEqual(stored().accounts, [{ email: 'real@example.test', value: slot.value }]);
+});
+
+test('merges a mislabelled imported account when its verified email is already saved', async t => {
+  const { accounts, slot, stored } = fixture(t);
+  slot.value = value('alice@example.test', 'old-alice');
+  await accounts.list();
+  await accounts.importAccounts([{ email: 'bob@example.test', refreshToken: 'imported-alice' }]);
+  await accounts.switchTo('bob@example.test');
+
+  // The language server rewrites the imported account's email after refreshing it.
+  slot.value = value('alice@example.test', 'imported-alice');
+  assert.deepEqual((await accounts.list()).accounts, [{ email: 'alice@example.test', current: true }]);
+  assert.deepEqual(stored().accounts, [{ email: 'alice@example.test', value: slot.value }]);
+
+  const imported = await accounts.importAccounts([{ email: 'bob@example.test', refreshToken: 'real-bob' }]);
+  assert.equal(imported.imported, 1);
+  await accounts.switchTo('bob@example.test');
+  assert.equal(slot.value, value('bob@example.test', 'real-bob'));
+  assert.deepEqual((await accounts.list()).accounts, [
+    { email: 'alice@example.test', current: false }, { email: 'bob@example.test', current: true },
+  ]);
+});
+
+test('cleans up duplicate token aliases saved by an earlier version', async t => {
+  const { accounts, slot, seedStore, stored, writes } = fixture(t);
+  slot.value = value('alice@example.test', 'shared');
+  const other = value('other@example.test', 'other');
+  seedStore({ accounts: [
+    { email: 'alice@example.test', value: slot.value },
+    { email: 'wrong@example.test', value: value('wrong@example.test', 'shared') },
+    { email: 'other@example.test', value: other },
+  ] });
+
+  assert.deepEqual((await accounts.list()).accounts, [
+    { email: 'alice@example.test', current: true }, { email: 'other@example.test', current: false },
+  ]);
+  assert.deepEqual(stored().accounts, [
+    { email: 'alice@example.test', value: slot.value }, { email: 'other@example.test', value: other },
+  ]);
+  const saved = writes();
+  await accounts.list();
+  assert.equal(writes(), saved);
 });

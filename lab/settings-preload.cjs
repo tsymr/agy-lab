@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('modelConnections', {
   googleAccounts: () => ipcRenderer.invoke('agy-lab:google-accounts'),
   googleSwitch: email => ipcRenderer.invoke('agy-lab:google-switch', email),
   googleAdd: () => ipcRenderer.invoke('agy-lab:google-add'),
+  googleImport: (text, email) => ipcRenderer.invoke('agy-lab:google-import', text, email),
   googleRemove: email => ipcRenderer.invoke('agy-lab:google-remove', email),
   storageWarning: () => ipcRenderer.invoke('agy-lab:storage-warning'),
   siwcAccounts: () => ipcRenderer.invoke('agy-lab:siwc-accounts'),
@@ -19,4 +20,7 @@ contextBridge.exposeInMainWorld('modelConnections', {
   remove: id => ipcRenderer.invoke('agy-lab:remove', id),
   setContext: (id, tokens) => ipcRenderer.invoke('agy-lab:set-context', id, tokens),
   setEfforts: (id, efforts) => ipcRenderer.invoke('agy-lab:set-efforts', id, efforts),
+  setWireApi: (id, value) => ipcRenderer.invoke('agy-lab:set-wire-api', id, value),
+  historyMode: () => ipcRenderer.invoke('agy-lab:history-mode'),
+  setHistoryMode: mode => ipcRenderer.invoke('agy-lab:set-history-mode', mode),
 });

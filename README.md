@@ -10,7 +10,7 @@
 
 1. 打开 AGY Lab，照常使用 Google 账号登录主窗口，再打开 **AGY Lab → 账号与模型连接…**。在 Windows 和 Linux 上，这些入口位于系统托盘菜单；没有托盘（例如默认的 GNOME）时，可在应用启动器中右键点击 **Antigravity Lab → 账号与模型连接…**。
 2. 选择连接方式：
-   - **API Key**：输入 OpenAI 兼容服务的接口根地址和 Key，点 **获取模型**。本机、内网和公网接口地址均支持 HTTP 和 HTTPS。使用 HTTP 时，Key 和对话会通过网络明文传输。已有连接可从列表复用凭据。同一服务的目录可能包括不支持聊天的模型，可用 **测试工具** 检查工具调用兼容性。
+   - **API Key**：输入 OpenAI 兼容服务的接口根地址和 Key，点 **获取模型**。本机、内网和公网接口地址均支持 HTTP 和 HTTPS。使用 HTTP 时，Key 和对话会通过网络明文传输。已有连接可从列表复用凭据。同一服务的目录可能包括不支持聊天的模型，可用 **测试工具** 检查工具调用兼容性。连接默认使用 Chat Completions（`/chat/completions`），服务商支持时可在列表中把接口格式切到 Responses（`/responses`），下一次请求生效；官方 OpenAI 和 ChatGPT 订阅由 Lab 自动选择，不提供此选项。
    - **ChatGPT 订阅（实验性）**：点 **Sign in with ChatGPT**，在浏览器完成授权并允许订阅共享，再点 **获取订阅模型**。可用性取决于账号资格、授权和服务端支持；该连接使用订阅共享额度，达到上限后不会自动切到 API 计费。
 3. 选中模型并点 **添加所选模型**，然后重启 Lab。新增或删除连接都要重启才会更新模型列表。模型与推理档位会出现在原生模型选择器及 **Settings → Models → Orchestrator Settings** 的角色列表中。
 
@@ -21,7 +21,9 @@
 ### 请求去向与诊断
 
 - 只有选中第三方模型的生成请求会转给对应服务。Lab 重建请求，不复制 Google 的请求头或项目元数据，但**会将生成所需的对话、代码片段及工具结果发给选定服务商**。Google 登录、额度和官方模型请求仍发往 Google；Lab 只在返回的模型目录中追加本地连接。
-- 第三方工具调用以占位签名写入会话，服务商的推理状态由 Lab 在本机保留，供同一服务后续请求使用。针对官方 OpenAI 的 API Key Responses 请求，Lab 会在适用时保持工具列表和系统提示的可缓存前缀稳定，并用增量消息表达提示的变化。缓存命中不作保证。
+- 第三方工具调用以占位签名写入会话，服务商的推理状态由 Lab 在本机保留，供同一服务后续请求使用。除 ChatGPT 订阅外，Lab 会保持工具列表和系统提示的可缓存前缀稳定。会话中增删 Skills、安装插件或改规则时，首次小改动在历史末尾说明；同一连接和会话连续两次收到相同的新提示后，Lab 改用新提示作为开头，后续历史可继续命中缓存，无需重启。官方 OpenAI 的 Responses 请求用 `allowed_tools` 限定本轮可调用的工具；其他服务商通过文字说明本轮不可用的工具，限制持续时将说明固定在开头，模型仍调用时由 Lab 回复错误结果并让模型继续，不交给 Antigravity。第三方 Chat Completions 请求会要求返回流式用量，DeepSeek 的缓存命中字段单独识别；xAI 连接按会话带 `x-grok-conv-id`，让同一会话尽量命中同一台服务器的缓存。缓存命中不作保证。
+
+  > **提示**：第三方 API 做了基础的缓存优化，但尚未测试实际缓存命中情况。若缓存有问题，请提交 Issue 反馈，谢谢。
 - 如果外部请求在收到 HTTP 响应前因网络错误失败（如连接被重置、DNS 解析失败），最多重试 3 次（间隔 1、2、4 秒）；拒绝重定向等确定性错误不重试；收到错误状态、响应开始后失败或用户取消时不重试。最终错误会显示模型、服务商及可用的失败原因（如网络错误码），不会自动换用其他模型。
 - **显示云端请求清单**查看路径、状态码及请求结构统计；清单不记录请求头、令牌、对话正文或文件内容。**导出模型诊断**可查看语言服务给界面的模型列表。分享诊断文件前请先检查其中的模型名、工具名和其他环境信息。
 
@@ -35,6 +37,7 @@ Google 和 ChatGPT 都可以保留多个账号的登录，同一时间各只使�
 
 - **记住账号**：在主窗口登录后，该账号会出现在「Google 账号」一栏并标为当前。
 - **添加**：点 **添加 Google 账号**，主窗口变为未登录（原账号已保存），再在主窗口登录另一个账号。
+- **导入**：点 **导入 Refresh Token**，粘贴 Antigravity 账号管理工具（如 Cockpit Tools、Antigravity Manager）导出的 JSON，或单个 `1//` 开头的 Refresh Token 并填写对应邮箱。邮箱或令牌已存在的账号会跳过。导入不切换当前账号，也不会联网校验，切换到该账号后才由语言服务换取访问令牌；只接受 Antigravity 签发的令牌，其他来源的令牌切换后会显示未登录。未用真实账号验收。
 - **切换**：在目标账号一行点 **切换**，语言服务会重启，主窗口重新加载后即为该账号。本地的历史对话所有账号共用。
 - **移除**：只在本机忘记该账号，不会撤销 Google 授权。
 
@@ -49,6 +52,21 @@ Google 和 ChatGPT 都可以保留多个账号的登录，同一时间各只使�
 - **移除**：退出该账号并尝试撤销授权；移除的是当前账号时，改用列表中的下一个。
 
 已添加的订阅模型由所有 ChatGPT 账号共用。账号套餐不同时，某个模型可能在另一个账号上不可用，可用该账号重新 **获取订阅模型**。切换后首轮请求不会命中提示缓存。
+
+## 与原版共享的规则和 Skills
+
+Lab 启动时把全局规则 `~/.gemini/GEMINI.md` 和全局 Skills 目录链接到原版应用的同名位置，两边编辑互通；对话记录默认不共享（见下节），插件和其他配置不共享。全局 Skills 放在 `~/.gemini/config/skills/<名字>/SKILL.md`（原版 Antigravity 读取这里；`~/.gemini/skills` 也会同步，但原版不从那里加载 Skills）。原版还没有这些位置时，Lab 会把自己已有的规则或 Skills 搬过去再链接，没有则建一个空的 Skills 目录。之前的 Lab 副本与原版冲突时，改名为 `*.lab-local` 保留。修改在重启 Lab 后生效。
+
+## 与原版同步对话记录和项目（可选）
+
+在 **账号与模型连接 → 对话记录与项目** 中选择 **独立**（默认）或 **同步**，重启 Lab 后生效。已开启同步的用户升级后重启即可。
+
+- **同步**：Lab 把对话、对话产物（`brain`）、批注、章节标题和对话锁（`presence`）链接到原版 `~/.gemini/antigravity/` 下的同名目录，两边看到同一份对话。Lab 原有的记录改名为 `*.lab-local` 保留，不与原版合并。对话摘要库和对话索引仍各自保存，语言服务启动时会根据对话目录重新整理。知识库和登录状态各自保存。
+- **项目**：两边共用 `~/.gemini/config/projects/`，项目菜单、资源、权限和启动脚本都随项目同步，包括已保存的「Not in Project」设置。开启同步时按项目 ID 补入 Lab 已建项目；同名不同 ID 的项目都保留，重名的 Lab 项目用数字后缀区分。同一 ID 以原版为准，Lab 开启同步前的版本保存在 `config/projects.lab-local/`。
+- **独立**：恢复 Lab 开启同步前的对话记录和项目；同步期间新建或修改的内容保留在原版目录。
+- 同步时不要同时运行两个应用：两边可能互相覆盖对话列表或项目修改。打开 Lab 时如果检测到原版正在运行，会提示先退出原版。
+- Lab 和原版登录不同的 Google 账号时，同步后两边会看到对方账号下的对话。在 Lab 里继续的第三方模型对话，在原版中打开后只能换用原版的模型。
+- 只影响本机工作区；WSL 和 SSH 远程主机的对话记录仍然独立。
 
 ## 本地构建
 
@@ -99,10 +117,10 @@ Windows 构建只用到 Python 和 `asar`，也可以在 macOS 上对一份原�
 WSL 工作区需要在构建时加入同版本官方 Linux x64 语言服务；2.36.0 文件发布于 <https://storage.googleapis.com/antigravity-public/antigravity-hub/2.36.0-5596661662220288/unsigned/language_server-linux-x64>，构建会按登记的 SHA-256 核验并补丁后随 Lab 携带：
 
 ```powershell
-python scripts\build_app.py --source "$env:LOCALAPPDATA\Programs\antigravity" --wsl-server C:\path\to\language_server-linux-x64
+python scripts\build_app.py --source "$env:LOCALAPPDATA\Programs\antigravity" --linux-server C:\path\to\language_server-linux-x64
 ```
 
-WSL 里的语言服务还需要能访问 Windows 上的 Lab 模型代理：在 `%UserProfile%\.wslconfig` 的 `[wsl2]` 下加入 `networkingMode=mirrored`（Windows 11 22H2+），执行 `wsl --shutdown` 后重新打开 Lab。Lab 启动 WSL 会话时会从发行版内探测代理（需要发行版里有 `bash`）；探测不通时 WSL 会话仍可使用，但只走 Google 官方模型，Lab 会提示第三方模型不可用。未带 `--wsl-server` 的构建不能连接 WSL。Lab 在发行版内使用独立的 `~/.agy-lab-server` 和 `~/.agy-lab`；与 Windows 一样，全局规则和 Skills 会链接到发行版内原版应用的 `~/.gemini` 副本。SSH 远程工作区仍不支持。
+WSL 里的语言服务还需要能访问 Windows 上的 Lab 模型代理：在 `%UserProfile%\.wslconfig` 的 `[wsl2]` 下加入 `networkingMode=mirrored`（Windows 11 22H2+），执行 `wsl --shutdown` 后重新打开 Lab。Lab 启动 WSL 会话时会从发行版内探测代理（需要发行版里有 `bash`）；探测不通时 WSL 会话仍可使用，但只走 Google 官方模型，Lab 会提示第三方模型不可用。未带 `--linux-server`（旧名 `--wsl-server` 仍可用）的构建不能连接 WSL。Lab 在发行版内使用独立的 `~/.agy-lab-server` 和 `~/.agy-lab`；与 Windows 一样，全局规则和 Skills 会链接到发行版内原版应用的 `~/.gemini` 副本。
 
 ### Linux x64
 
@@ -131,6 +149,43 @@ python3 scripts/platform_linux.py --source build/source/Antigravity-x64 --output
 Lab 与语言服务的数据默认位于 `~/.config/AGY Lab/`（配置了 `XDG_CONFIG_HOME` 时使用其下的 `AGY Lab/`）。与其他平台一样，只有全局规则与 Skills 可通过链接共享；会话和配置文件独立。
 
 已在 Linux x64 的 Xvfb 会话中使用隔离的用户目录验证主窗口启动、语言服务启动、Lab 数据目录隔离、`agy-lab://` 注册，以及从桌面快捷项打开连接窗口。不使用系统密钥环时，连接窗口显示弱保护提示。真实账号登录与回跳、第三方模型交接及 Google 多账号切换均为**未验收**。
+
+### SSH 远程主机（实验性）
+
+**尚未用真实主机和真实账号验收。** 原版自带的 SSH 远程功能在 Lab 中经过改写：远端运行 Lab 打过补丁的语言服务，使用 Lab 自己的目录，与原版完全隔离。
+
+#### 构建
+
+macOS 和 Windows 构建需要加入官方 Linux x64 语言服务（与 WSL 共用，[2.36.0 下载](https://storage.googleapis.com/antigravity-public/antigravity-hub/2.36.0-5596661662220288/unsigned/language_server-linux-x64)），构建会核验哈希并打补丁后随 Lab 携带。Linux 桌面版直接使用自带的语言服务，不需要这个参数：
+
+```sh
+python3 scripts/build_app.py --source /Applications/Antigravity.app --linux-server /path/to/language_server-linux-x64
+```
+
+不需要 SSH 时加 `--no-ssh`（三个平台都支持）：所有 SSH 连接（新建、命令行 `--ssh-host`、恢复上次的窗口、自动重连）在第一步就被拒绝并给出提示，不会开启转发，也不会生成令牌。界面里的 SSH 入口来自语言服务内置的界面，仍会显示。macOS 上 `--no-ssh` 不能和 `--linux-server` 同时使用；Windows 上 `--linux-server` 仍用于 WSL。macOS 和 Windows 不带 `--linux-server`（也没有 `--no-ssh`）时，连接会在上传语言服务这一步报错。
+
+#### 主机要求
+
+- Linux x64，有 POSIX `sh` 和 `gzip`；不支持 arm64 和 Windows 主机。
+- 只支持 Antigravity 2.36.0。
+- 使用第三方模型时，主机的 sshd 要允许 TCP 转发（`AllowTcpForwarding`），并且有 `curl` 或 `wget`。
+
+#### 已知限制
+
+- **首次连接要上传约 225 MB**：Lab 总是从本机上传自己的语言服务，从不在主机上下载原版；同一补丁版本之后不再重复上传。
+- **第三方模型依赖这台电脑**：配置了第三方连接后，远端的全部模型请求（包括 Google）都经过本机转发。断开连接后，远端后台继续运行的代理无法调用任何模型；原版的设计是断开后照样能运行。没有第三方连接时，远端直连 Google，和原版一样。
+- **不能按主机单独关闭转发**：只要 Lab 里有第三方连接，所有 SSH 主机都走转发。
+- **已运行的远端服务不会切换线路**：在添加第三方连接之前启动的远端服务仍然直连 Google，要在远端窗口停止服务器后重新连接。
+- **旧版远端服务的别名连接**：升级前已在运行的服务缺少转发标识，Lab 会提示无法确认。使用原地址连接可让 Lab 保存有效配置，之后相同配置的别名可共用转发；也可以停止远端服务后重新连接。升级后新启动的服务会自动识别同一台电脑的转发。
+- **端口被占用时**：如果端口还被睡眠前的旧会话占着，这次新启动的服务只用 Google 模型，等旧会话结束后重启远端服务即可。如果被其他用户的进程占用，Lab 会为该主机更换端口和令牌并提示；仍在运行的远端服务在重启前无法调用任何模型。
+- **影响代理在远端执行的命令**：这些命令会继承大写的 `HTTP_PROXY`。curl、wget、apt 不读大写变量，不受影响；Go、Python 等工具访问外部 `http://` 明文地址会被拒绝（`https://` 和本机地址不受影响），需要去掉 `HTTP_PROXY` 再运行。这些命令也能读到令牌，它们本来就以你的身份运行。
+- **其他**：开发用环境变量 `ANTIGRAVITY_SSH_LS_VERSION` / `ANTIGRAVITY_SSH_LS_REMOTE_PATH` 在 Lab 中无效。远端窗口可能不显示中文界面。用量插件读不到主机上的数据。
+
+#### 工作方式
+
+- **目录**：远端安装在 `~/.agy-lab-hub-server`，数据在 `~/.agy-lab/gemini`，登录凭据只存在 Lab 自己的位置；原版的 `~/.antigravity-hub-server`、`~/.gemini` 和其中登录的账号都不受影响。全局规则和 Skills 会链接到主机上原版的 `~/.gemini` 副本。
+- **令牌**：主机上的其他用户也能连到转发端口，所以每台主机有独立的随机令牌。令牌只放在远端语言服务的 `HTTP_PROXY` 环境变量里（只有你本人和 root 能读），不出现在命令行参数中；本机加密保存在 Lab 数据目录的 `ssh-forwards.json`。本机只放行带有效令牌、发往 Cloud Code 的请求。
+- **检查**：远端每次启动语言服务前，会用 `curl` 或 `wget` 做一次性检查，确认端口确实通到这台电脑，通过后才让新服务走转发。
 
 ### 可选：中文界面
 

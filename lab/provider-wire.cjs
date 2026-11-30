@@ -68,6 +68,11 @@ function messagesFor(request) {
     if (result.parts?.length) pendingUserParts.push(...contentParts(result.parts));
   }
 
+  function flushUserParts() {
+    if (pendingCalls.length || !pendingUserParts.length) return;
+    messages.push({ role: 'user', content: compactContent(pendingUserParts.splice(0)) });
+  }
+
   for (const item of request.contents || []) {
     if (item.role && item.role !== 'user' && item.role !== 'model') {
       throw new Error(`Unsupported message role: ${item.role}`);
@@ -80,6 +85,8 @@ function messagesFor(request) {
       else parts.push(part);
     }
     if (item.role === 'model') {
+      // The provider requires every tool result before a user message with its attachments.
+      flushUserParts();
       if (!parts.length) continue;
       if (pendingCalls.length) throw new Error('The conversation has unfinished tool results');
       const calls = [];
@@ -106,10 +113,7 @@ function messagesFor(request) {
       continue;
     }
     for (const part of parts) pendingUserParts.push(...contentParts([part]));
-    if (!pendingCalls.length && pendingUserParts.length) {
-      messages.push({ role: 'user', content: compactContent(pendingUserParts) });
-      pendingUserParts.length = 0;
-    }
+    flushUserParts();
   }
   if (pendingCalls.length) throw new Error('The conversation has unfinished tool results');
   return messages;
@@ -212,10 +216,28 @@ async function httpError(response) {
   return new Error(`Model provider returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 500)}` : ''}`);
 }
 
+const XAI_ORIGIN = 'https://api.x.ai';
+// Gateways that pool accounts, such as Magpie, name the caller by the first word of its
+// User-Agent; Node's own ("node") read as an unnamed script.
+const USER_AGENT = 'agy-lab';
+
+// Headers that say who calls and which conversation a call belongs to. `session` is a hash,
+// never the language server's own session ID. The subscription keeps its own client headers.
+// `x-session-id` lets gateways keep a conversation on one account and group its usage;
+// xAI keeps its prompt cache per server and routes a conversation by `x-grok-conv-id`.
+function clientHeaders(connection, session) {
+  if (connection.authType === 'siwc') return session ? { 'session-id': session } : {};
+  const headers = { 'user-agent': USER_AGENT };
+  if (!session) return headers;
+  headers['x-session-id'] = session;
+  if (new URL(connection.baseUrl).origin === XAI_ORIGIN) headers['x-grok-conv-id'] = session;
+  return headers;
+}
+
 function responseChunk(parts, finishReason) {
   const candidate = { index: 0, content: { role: 'model', parts } };
   if (finishReason) candidate.finishReason = finishReason;
   return { candidates: [candidate] };
 }
 
-module.exports = { normalizeBaseUrl, messagesFor, toolsFor, sseData, responseChunk, httpError, postStream };
+module.exports = { normalizeBaseUrl, messagesFor, toolsFor, sseData, responseChunk, httpError, postStream, clientHeaders };

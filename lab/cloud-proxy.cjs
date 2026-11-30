@@ -7,7 +7,7 @@ const { randomUUID } = require('node:crypto');
 const http = require('node:http');
 const https = require('node:https');
 const path = require('node:path');
-const { Inventory, MAX_SAMPLE, decodeBody } = require('./cloud-inventory.cjs');
+const { Inventory, MAX_SAMPLE, decodeBody, modelOf } = require('./cloud-inventory.cjs');
 
 const GENERATE_PATH = '/v1internal:streamGenerateContent';
 const CATALOGUE_PATH = '/v1internal:fetchAvailableModels';
@@ -34,11 +34,6 @@ function jsonBody(body, contentType) {
   } catch {
     return undefined;
   }
-}
-
-function modelOf(value) {
-  const model = value?.model ?? value?.request?.model;
-  return typeof model === 'string' ? model : undefined;
 }
 
 async function readBody(request) {
@@ -151,7 +146,7 @@ async function startCloudProxy({ upstream, inventoryFile, external }) {
   const inventory = new Inventory(inventoryFile);
   const agent = new (upstreamUrl.protocol === 'https:' ? https : http).Agent({ keepAlive: true });
   const context = { upstream: upstreamUrl, agent, inventory };
-  const server = http.createServer(async (request, response) => {
+  const handle = async (request, response) => {
     if (probes.has(request.url)) {
       probes.get(request.url).arrived = true;
       probes.delete(request.url);
@@ -185,10 +180,11 @@ async function startCloudProxy({ upstream, inventoryFile, external }) {
       inventory.record({ method: request.method, url: '/agy-lab-external' + pathname, model, status: response.statusCode });
       return;
     }
-    inventory.sampleRequest(request.method, request.url, body, request.headers['content-type']);
+    if (body.length) inventory.sampleRequest(request.method, request.url, value);
     const rewrite = external && pathname === CATALOGUE_PATH ? external.rewriteCatalogue : undefined;
     forward(context, request, response, body, model, rewrite);
-  });
+  };
+  const server = http.createServer(handle);
   // Generation responses are long-lived streams.
   server.requestTimeout = 0;
   await new Promise((resolve, reject) => {
@@ -198,6 +194,8 @@ async function startCloudProxy({ upstream, inventoryFile, external }) {
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     inventory,
+    // For other entry points (the SSH gate) that authenticate before handing over.
+    handle,
     async close() {
       inventory.flush();
       server.closeAllConnections();
@@ -234,14 +232,19 @@ function nativeRoute() {
   });
 }
 
-async function cloudEndpoint(officialEndpoint) {
+// The proxy in front of `officialEndpoint`, started once per process.
+function sharedProxy(officialEndpoint) {
   shared ??= startCloudProxy({
     upstream: officialEndpoint, inventoryFile: inventoryPath(), external: nativeRoute(),
   }).catch(error => {
     shared = undefined;
     throw error;
   });
-  return (await shared).url;
+  return shared;
 }
 
-module.exports = { startCloudProxy, cloudEndpoint, expectProbe, inventoryPath };
+async function cloudEndpoint(officialEndpoint) {
+  return (await sharedProxy(officialEndpoint)).url;
+}
+
+module.exports = { startCloudProxy, sharedProxy, cloudEndpoint, expectProbe, inventoryPath };
