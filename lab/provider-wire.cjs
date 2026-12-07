@@ -1,5 +1,11 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
+const { postStream, reportTransportFailure } = require('./provider-transport.cjs');
+const { withProviderDetails } = require('./model-provider-error.cjs');
+const { sseData, responseFrames } = require('./provider-stream.cjs');
+
 function normalizeBaseUrl(baseUrl) {
   const url = new URL(baseUrl);
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
@@ -15,14 +21,38 @@ function normalizeBaseUrl(baseUrl) {
 const INTEGER_KEYWORDS = new Set([
   'minItems', 'maxItems', 'minLength', 'maxLength', 'minProperties', 'maxProperties',
 ]);
+const SUBSCHEMA_KEYS = new Set([
+  'items', 'additionalProperties', 'additionalItems', 'unevaluatedProperties', 'unevaluatedItems',
+  'contains', 'not', 'if', 'then', 'else', 'propertyNames', 'contentSchema',
+]);
+const SUBSCHEMA_ARRAY_KEYS = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
+const SUBSCHEMA_MAP_KEYS = new Set([
+  'properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas', 'dependencies',
+]);
 
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object') return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+// 仅转换 Gemini Schema 结构关键字，跳过 const/enum/default 等业务数据节点且保持属性名原样。
 function schemaForOpenAI(schema) {
-  if (Array.isArray(schema)) return schema.map(schemaForOpenAI);
-  if (!schema || typeof schema !== 'object') return schema;
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return schema;
   return Object.fromEntries(Object.entries(schema).map(([key, value]) => {
     if (key === 'type' && typeof value === 'string') return [key, value.toLowerCase()];
+    if (key === 'type' && Array.isArray(value)) {
+      return [key, value.map((type) => typeof type === 'string' ? type.toLowerCase() : type)];
+    }
     if (INTEGER_KEYWORDS.has(key) && typeof value === 'string' && /^\d+$/.test(value)) return [key, Number(value)];
-    return [key, schemaForOpenAI(value)];
+    if ((key === 'items' || SUBSCHEMA_ARRAY_KEYS.has(key)) && Array.isArray(value)) {
+      return [key, value.map(schemaForOpenAI)];
+    }
+    if (SUBSCHEMA_KEYS.has(key)) return [key, schemaForOpenAI(value)];
+    if (SUBSCHEMA_MAP_KEYS.has(key) && isPlainObject(value)) {
+      return [key, Object.fromEntries(Object.entries(value).map(([name, subschema]) => [name, schemaForOpenAI(subschema)]))];
+    }
+    return [key, value];
   }));
 }
 
@@ -44,7 +74,7 @@ function compactContent(parts) {
   return parts.map((part) => part.text).join('');
 }
 
-function messagesFor(request) {
+function messagesFor(request, historyUpdates = [], updateRole = 'user', stringifyToolValue = JSON.stringify) {
   const messages = [];
   const pendingCalls = [];
   const pendingUserParts = [];
@@ -63,7 +93,7 @@ function messagesFor(request) {
     if (position < 0) throw new Error('A tool result has no matching call in the conversation');
     const [call] = pendingCalls.splice(position, 1);
     const value = result.response;
-    const content = typeof value === 'string' ? value : JSON.stringify(value ?? {});
+    const content = typeof value === 'string' ? value : stringifyToolValue(value ?? {});
     messages.push({ role: 'tool', tool_call_id: call.id, content });
     if (result.parts?.length) pendingUserParts.push(...contentParts(result.parts));
   }
@@ -73,7 +103,17 @@ function messagesFor(request) {
     messages.push({ role: 'user', content: compactContent(pendingUserParts.splice(0)) });
   }
 
-  for (const item of request.contents || []) {
+  const contents = request.contents || [];
+  let nextUpdate = 0;
+  for (let index = 0; index <= contents.length; index++) {
+    // Each insertion follows a complete host request, including all pending tool results.
+    const update = historyUpdates[nextUpdate];
+    if (update?.after === index) {
+      messages.push({ role: updateRole, content: update.text });
+      nextUpdate++;
+    }
+    if (index === contents.length) break;
+    const item = contents[index];
     if (item.role && item.role !== 'user' && item.role !== 'model') {
       throw new Error(`Unsupported message role: ${item.role}`);
     }
@@ -97,15 +137,19 @@ function messagesFor(request) {
           const { name, args, id } = part.functionCall;
           if (!name) throw new Error('A tool call in the conversation has no name');
           const callId = id || `call_history_${++callNumber}`;
-          calls.push({ id: callId, type: 'function', function: { name, arguments: JSON.stringify(args ?? {}) } });
+          calls.push({ id: callId, type: 'function', function: { name, arguments: stringifyToolValue(args ?? {}) } });
           pendingCalls.push({ id: callId, name });
         } else if (part.thought && typeof part.text === 'string') {
           thought.push(part.text);
+        } else if ((part.thought || typeof part.thoughtSignature === 'string') &&
+                   Object.keys(part).every(key => key === 'thought' || key === 'thoughtSignature')) {
+          // Gemini may emit a redacted thought or standalone thoughtSignature part without text.
         } else {
           text.push(...contentParts([part]));
         }
       }
       const content = compactContent(text);
+      if (!content && !calls.length && !thought.length) continue;
       const message = { role: 'assistant', content: content || null };
       if (thought.length) message.reasoning_content = thought.join('');
       if (calls.length) message.tool_calls = calls;
@@ -132,8 +176,9 @@ function toolsFor(request) {
         function: {
           name: declaration.name,
           ...(declaration.description ? { description: declaration.description } : {}),
-          parameters: schemaForOpenAI(
-            declaration.parametersJsonSchema ?? declaration.parameters ?? { type: 'object', properties: {} },
+          // 标准 JSON Schema 优先原样保留，仅对 Gemini 旧版 parameters 执行兼容转换。
+          parameters: declaration.parametersJsonSchema ?? (
+            declaration.parameters == null ? { type: 'object', properties: {} } : schemaForOpenAI(declaration.parameters)
           ),
         },
       });
@@ -142,96 +187,126 @@ function toolsFor(request) {
   return declarations;
 }
 
-async function* sseData(body) {
+const MAX_ERROR_BODY_BYTES = 16 * 1024;
+
+async function shortErrorBody(body) {
+  if (!body) return '';
   const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let ended = false;
+  const chunks = [];
+  let bytes = 0;
   try {
     for (;;) {
-      const { value, done } = await reader.read();
-      buffer += decoder.decode(value, { stream: !done });
-      let boundary;
-      while ((boundary = /\r\n\r\n|\r\n\n|\n\r\n|\n\n|\r\r/.exec(buffer))) {
-        const event = buffer.slice(0, boundary.index);
-        buffer = buffer.slice(boundary.index + boundary[0].length);
-        const lines = event.split(/\r\n|\r|\n/).filter((line) => line.startsWith('data:'));
-        if (lines.length) yield lines.map((line) => line.slice(5).replace(/^ /, '')).join('\n');
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, bytes).toString('utf8').trim();
+      bytes += value.byteLength;
+      if (bytes > MAX_ERROR_BODY_BYTES) {
+        await reader.cancel();
+        return '';
       }
-      if (done) {
-        ended = true;
-        if (buffer.trim()) throw new Error('The model stream ended with an incomplete event');
-        return;
-      }
+      chunks.push(value);
     }
+  } catch {
+    // A failed error-body read still leaves the HTTP status and request ID.
+    return '';
   } finally {
-    if (!ended) await reader.cancel();
     reader.releaseLock();
   }
 }
 
-const CONNECT_RETRIES = 3;
-const CONNECT_RETRY_DELAY_MS = 1000;
-
-// The network error under undici's generic "fetch failed", e.g. "ECONNRESET: other side closed".
-function networkCause(error) {
-  const cause = error?.cause;
-  if (!cause) return '';
-  const code = cause.code || cause.name;
-  return [code, cause.message].filter(Boolean).filter((part, index, parts) => parts.indexOf(part) === index).join(': ');
+function plainTextProblem(value) {
+  const message = value.trim();
+  return message && !'<{['.includes(message[0]) ? { message } : undefined;
 }
 
-// Sends a streaming request. A failure before any response arrives means the provider produced
-// nothing, so it is retried up to three times with doubling delays; once a response exists,
-// failures are never repeated here.
-async function postStream(url, init, { fetch: send = fetch, delay = CONNECT_RETRY_DELAY_MS } = {}) {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await send(url, init);
-    } catch (error) {
-      // Network failures carry a system or undici error code (ECONNRESET, ENOTFOUND,
-      // UND_ERR_SOCKET…); a refused redirect or bad URL has none and is never transient.
-      if (init.signal?.aborted || !(error instanceof TypeError) || typeof error.cause?.code !== 'string') throw error;
-      const cause = networkCause(error);
-      if (attempt > CONNECT_RETRIES) {
-        throw new Error(`${error.message}${cause ? ` (${cause})` : ''}，已自动重试 ${CONNECT_RETRIES} 次`, { cause: error });
-      }
-      console.error(`[agy-lab] Model request failed before a response${cause ? ` (${cause})` : ''}; retry ${attempt}/${CONNECT_RETRIES}.`);
-      await new Promise(resolve => setTimeout(resolve, delay * 2 ** (attempt - 1)));
-      if (init.signal?.aborted) throw error;
-    }
+async function readHttpProblem(response) {
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  if (contentType === 'text/html' || contentType === 'application/xhtml+xml') {
+    await response.body?.cancel().catch(() => {});
+    return undefined;
   }
-}
-
-// Builds an error that keeps the provider's own explanation, which is needed to act on it.
-async function httpError(response) {
-  let detail = '';
+  const text = await shortErrorBody(response.body);
+  if (!text) return undefined;
   try {
-    const body = await response.text();
-    const parsed = JSON.parse(body);
-    detail = parsed.error?.message || parsed.message || '';
+    return JSON.parse(text);
   } catch {
-    // A body that is not JSON carries no usable explanation.
+    return contentType === 'text/plain' ? plainTextProblem(text) : undefined;
   }
-  return new Error(`Model provider returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 500)}` : ''}`);
+}
+
+// Keeps a bounded provider explanation and selected fields, regardless of response framing.
+async function httpError(response, apiKey, formatError) {
+  const body = await readHttpProblem(response);
+  const error = formatError
+    ? formatError(body, response.status)
+    : new Error(`Model provider returned HTTP ${response.status}`);
+  const problem = typeof body === 'string' ? plainTextProblem(body) : body;
+  return withProviderDetails(error, response, problem, apiKey);
+}
+
+async function requestProviderStream(url, init, { apiKey, formatError, onTransportFailure, onResponseHeaders, ...transport }, consume) {
+  const response = await postStream(url, init, { ...transport, onTransportFailure });
+  onResponseHeaders?.(response.headers, response.status);
+  const started = performance.now();
+  if (!response.ok) {
+    const error = await httpError(response, apiKey, formatError);
+    init.signal?.throwIfAborted();
+    reportTransportFailure(onTransportFailure, {
+      stage: 'http_response', started, httpStatus: response.status,
+    });
+    throw error;
+  }
+  try {
+    if (!response.body) throw new Error('The model provider returned an empty response · format=empty · end=EOF');
+    return await consume(response);
+  } catch (error) {
+    init.signal?.throwIfAborted();
+    reportTransportFailure(onTransportFailure, { stage: 'response_stream', started, error, httpStatus: response.status });
+    throw withProviderDetails(error, response, undefined, apiKey);
+  }
 }
 
 const XAI_ORIGIN = 'https://api.x.ai';
+const OPENCODE_HOST = 'opencode.ai';
 // Gateways that pool accounts, such as Magpie, name the caller by the first word of its
 // User-Agent; Node's own ("node") read as an unnamed script.
 const USER_AGENT = 'agy-lab';
 
+function isOpencodeUrl(baseUrl) {
+  if (!baseUrl) return false;
+  try {
+    const url = baseUrl instanceof URL ? baseUrl : new URL(baseUrl);
+    return url.protocol === 'https:' &&
+      (url.hostname === OPENCODE_HOST || url.hostname.endsWith(`.${OPENCODE_HOST}`));
+  } catch {
+    return false;
+  }
+}
+
 // Headers that say who calls and which conversation a call belongs to. `session` is a hash,
 // never the language server's own session ID. The subscription keeps its own client headers.
 // `x-session-id` lets gateways keep a conversation on one account and group its usage;
-// xAI keeps its prompt cache per server and routes a conversation by `x-grok-conv-id`.
+// xAI keeps its prompt cache per server and routes a conversation by `x-grok-conv-id`;
+// OpenCode Go requires `x-opencode-session` on conversation requests for routing and caching.
 function clientHeaders(connection, session) {
   if (connection.authType === 'siwc') return session ? { 'session-id': session } : {};
   const headers = { 'user-agent': USER_AGENT };
   if (!session) return headers;
   headers['x-session-id'] = session;
-  if (new URL(connection.baseUrl).origin === XAI_ORIGIN) headers['x-grok-conv-id'] = session;
+  const url = new URL(connection.baseUrl);
+  if (url.origin === XAI_ORIGIN) headers['x-grok-conv-id'] = session;
+  if (isOpencodeUrl(url)) headers['x-opencode-session'] = session;
   return headers;
+}
+
+// OpenCode Go rejects conversation requests without `x-opencode-session` (400 MissingSessionID),
+// so sessionless generation calls (auxiliary turns or local CLI turns without a detected session)
+// fall back to a per-request ID instead of failing.
+function generationSession(connection, session) {
+  if (session) return session;
+  if (connection?.authType !== 'siwc' && isOpencodeUrl(connection?.baseUrl)) {
+    return `agy-lab-${randomUUID()}`;
+  }
+  return undefined;
 }
 
 function responseChunk(parts, finishReason) {
@@ -240,4 +315,7 @@ function responseChunk(parts, finishReason) {
   return { candidates: [candidate] };
 }
 
-module.exports = { normalizeBaseUrl, messagesFor, toolsFor, sseData, responseChunk, httpError, postStream, clientHeaders };
+module.exports = {
+  normalizeBaseUrl, messagesFor, toolsFor, sseData, responseFrames, responseChunk, requestProviderStream,
+  clientHeaders, generationSession,
+};

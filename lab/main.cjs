@@ -3,41 +3,53 @@
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const fs = require('node:fs');
-const { app, session, BrowserWindow, MenuItem, ipcMain, shell, safeStorage, dialog } = require('electron');
+const { app, session, BrowserWindow, MenuItem, ipcMain, shell, safeStorage, dialog, powerMonitor } = require('electron');
 const { registerDesktop, createDesktopAction } = require('./linux-desktop.cjs');
+const menuActions = require('./menu-actions.cjs');
 const { storageWarning } = require('./linux-storage-warning.cjs');
+const proxy = require('./proxy-desktop.cjs').initProxy(app, session);
+const mcpImport = require('./mcp-import.cjs');
 require('./zh.cjs').enableChinese(app, session);
+const powertoolsEnabled = Boolean(require('./powertools.cjs').enablePowertools(app, session, ipcMain));
+const labShell = require('./lab-shell.cjs').createLabShell({ app, session, BrowserWindow, powertoolsEnabled });
 // Runs before the language server starts, which reads these from the Lab's gemini directory.
 require('./shared-config.cjs').linkSharedConfig(
   path.join(app.getPath('userData'), 'gemini'), path.join(require('node:os').homedir(), '.gemini'));
 const history = require('./history-sync.cjs');
-const historyMode = history.readMode(app.getPath('userData'));
+const mcpSync = require('./mcp-sync.cjs');
 // Registered before the host's whenReady handler starts the language server.
 app.once('ready', () => {
-  if (historyMode === 'shared' && !history.confirmSharedStartup(dialog)) return app.exit(0);
+  const userData = app.getPath('userData');
+  const originalGeminiDir = path.join(require('node:os').homedir(), '.gemini');
   try {
-    history.applyHistoryMode(
-      path.join(app.getPath('userData'), 'gemini', 'agy-lab'),
-      path.join(require('node:os').homedir(), '.gemini', 'antigravity'), historyMode);
-  } catch (error) {
-    try { dialog.showErrorBox('AGY Lab 无法启动', error.message); }
-    finally { app.exit(1); }
+    if (!history.startHistory({ userData, originalAppDir: path.join(originalGeminiDir, 'antigravity'), dialog })) return;
+    mcpSync.startMcpSync({ userData, originalGeminiDir, dialog });
+  } finally {
+    if (!history.activeMode() || !mcpSync.activeMode()) app.exit(0);
   }
 });
 const connections = require('./connections.cjs');
-const { generate } = require('./provider.cjs');
+const { probeChat } = require('./chat-probe.cjs');
+const { subscriptionSpeed } = require('./subscription-speed.cjs');
 const { probeTools } = require('./tool-probe.cjs');
-const { inventoryPath } = require('./cloud-proxy.cjs');
-const { exportModelDiagnostics } = require('./model-diagnostics.cjs');
+const { inventoryPath, skippedModelLabels } = require('./cloud-desktop.cjs');
+const showErrorExport = require('./error-export.cjs').installErrorExport();
 
 const settingsFile = path.join(__dirname, 'connections.html');
 let settingsWindow;
+let proxyRecovery = false;
 let pendingTest;
 let pendingSignIn;
 const siwc = require('./siwc.cjs');
-const accounts = require('./siwc-accounts.cjs');
+const accounts = require('./siwc-desktop.cjs');
+const { CHATGPT_USAGE_URL } = require('./chatgpt-quota.cjs');
+const chatgptQuota = require('./chatgpt-quota-desktop.cjs');
 const google = require('./google-accounts.cjs');
-const { parseGoogleImport } = require('./google-import.cjs');
+const googleQuota = require('./google-quota-desktop.cjs');
+require('./google-native-refresh.cjs').clearPreviousRenewal(app.getPath('userData'));
+const googleBackup = require('./google-backup.cjs');
+const googleOAuth = require('./google-oauth.cjs');
+let pendingRestore;
 let discovery;
 
 if (process.platform === 'linux') {
@@ -46,12 +58,43 @@ if (process.platform === 'linux') {
   });
 }
 
+function broadcastUiEvent(channel, payload) {
+  settingsWindow?.webContents.send(channel, payload);
+  labShell.broadcast(channel, payload);
+}
+
+app.once('ready', () => {
+  const unsubscribe = google.onRenewalChange(() => {
+    broadcastUiEvent('agy-lab:google-renewal-changed');
+    googleQuota.notifyChanged();
+  });
+  const unsubscribeSiwcQuota = chatgptQuota.subscribe(() => broadcastUiEvent('agy-lab:siwc-quota-changed'));
+  const renew = () => {
+    void google.renewSavedAccounts().catch(() => console.warn('[agy-lab] 无法检查已保存 Google 账号的续期状态。'));
+  };
+  const timer = setInterval(renew, 60000);
+  timer.unref();
+  powerMonitor.on('resume', renew);
+  app.once('will-quit', () => {
+    clearInterval(timer);
+    powerMonitor.off('resume', renew);
+    unsubscribe();
+    unsubscribeSiwcQuota();
+    labShell.dispose();
+  });
+  renew();
+});
+
+function isAuthorizedSettingsWindow(event) {
+  return Boolean(settingsWindow && event.sender === settingsWindow.webContents &&
+    event.senderFrame === event.sender.mainFrame &&
+    event.senderFrame.url === pathToFileURL(settingsFile).href);
+}
+
 function register(command, fn) {
   ipcMain.handle('agy-lab:' + command, async (event, ...args) => {
-    if (!settingsWindow || event.sender !== settingsWindow.webContents ||
-        event.senderFrame !== event.sender.mainFrame ||
-        event.senderFrame.url !== pathToFileURL(settingsFile).href) {
-      throw new Error('此操作仅限本地模型连接设置窗口。');
+    if (!isAuthorizedSettingsWindow(event) && !labShell.isEligibleHubSender(event)) {
+      throw new Error('此操作仅限 AGY Lab 本地主窗口或设置窗口。');
     }
     return fn(...args);
   });
@@ -74,26 +117,90 @@ function accountId(id) {
   return id;
 }
 register('siwc-accounts', accounts.list);
-register('siwc-add', () => runSiwcSignIn(options => accounts.add(options)));
-register('siwc-signin', (id, reconsent) => {
-  accountId(id);
-  return runSiwcSignIn(options => accounts.signIn(id, { ...options, reconsent: reconsent === true }));
+register('siwc-add', async () => {
+  const list = await runSiwcSignIn(options => accounts.add(options));
+  chatgptQuota.notifyChanged();
+  return list;
 });
-register('siwc-activate', id => accounts.setActive(accountId(id)));
-register('siwc-remove', id => accounts.remove(accountId(id)));
+register('siwc-signin', async (id, reconsent) => {
+  accountId(id);
+  const list = await runSiwcSignIn(options => accounts.signIn(id, { ...options, reconsent: reconsent === true }));
+  chatgptQuota.notifyChanged();
+  return list;
+});
+register('siwc-activate', id => {
+  const list = accounts.setActive(accountId(id));
+  chatgptQuota.notifyChanged();
+  return list;
+});
+register('siwc-remove', async id => {
+  const target = accountId(id);
+  const result = await accounts.remove(target);
+  try {
+    chatgptQuota.removeAccount(target);
+  } catch {
+    result.warning = [result.warning, '订阅账号已移除，但未能清理该账号的本机额度数据。'].filter(Boolean).join(' ');
+  }
+  return result;
+});
 register('siwc-cancel-signin', () => pendingSignIn?.abort());
+register('siwc-quota', force => chatgptQuota.getSnapshot({ force: force === true }));
+register('siwc-quota-authorize', id => runSiwcSignIn(options => chatgptQuota.authorizeQuota(accountId(id), options)));
+register('siwc-quota-disconnect', id => chatgptQuota.disconnectQuota(accountId(id)));
+register('siwc-set-codex-bridge', enabled => chatgptQuota.setCodexBridgeEnabled(Boolean(enabled)));
+register('siwc-open-usage', () => shell.openExternal(CHATGPT_USAGE_URL));
 function googleEmail(email) {
   if (typeof email !== 'string') throw new Error('该 Google 账号已移除。');
   return email;
 }
-register('google-accounts', google.list);
-register('google-switch', email => google.switchTo(googleEmail(email)));
+register('google-accounts', async () => ({ ...await google.list(), importAvailable: googleOAuth.isConfigured() }));
+register('google-switch', async email => {
+  const result = await google.switchTo(googleEmail(email));
+  googleQuota.notifyChanged();
+  return result;
+});
 register('google-add', google.prepareAdd);
-register('google-import', (text, email) => google.importAccounts(parseGoogleImport(text, email)));
-register('google-remove', email => google.remove(googleEmail(email)));
+register('google-backup-preview', text => {
+  if (!googleOAuth.isConfigured()) throw new Error('此版本未启用 Google 账号导入。');
+  return googleBackup.preview(text);
+});
+register('google-backup-import', async (text, indexes) => {
+  if (!googleOAuth.isConfigured()) throw new Error('此版本未启用 Google 账号导入。');
+  if (pendingRestore) throw new Error('正在导入 Google 账号。');
+  if (!Array.isArray(indexes) || !indexes.length || !indexes.every(Number.isInteger)) {
+    throw new Error('请选择要导入的账号。');
+  }
+  const operation = new AbortController();
+  pendingRestore = operation;
+  try {
+    const results = [];
+    for (const index of [...new Set(indexes)]) {
+      try {
+        const signal = AbortSignal.any([operation.signal, AbortSignal.timeout(20000)]);
+        const profile = await googleBackup.verifyBackup(text, index, { signal });
+        signal.throwIfAborted();
+        const saved = await google.restore(profile);
+        results.push({ index, email: saved.email, current: saved.current });
+      } catch (error) {
+        if (operation.signal.aborted) throw error;
+        results.push({ index, error: error.message });
+      }
+    }
+    googleQuota.notifyChanged();
+    return { ...await google.list(), importAvailable: true, results };
+  } finally { pendingRestore = undefined; }
+});
+register('google-remove', async email => {
+  const target = googleEmail(email);
+  const result = await google.remove(target);
+  googleQuota.removeAccount(target);
+  return result;
+});
 register('storage-warning', () => process.platform === 'linux'
   ? storageWarning(safeStorage.getSelectedStorageBackend(), app.getPath('userData')) : undefined);
-register('list', connections.describeConnections);
+register('list', () => connections.describeConnections().map(row => ({
+  ...row, skippedModels: skippedModelLabels(row.id),
+})));
 register('discover', async input => {
   discovery?.abort();
   const controller = new AbortController();
@@ -111,13 +218,50 @@ register('remove', connections.removeConnection);
 register('set-context', connections.setContextTokens);
 register('set-efforts', connections.setReasoningEfforts);
 register('set-wire-api', connections.setWireApi);
-register('history-mode', () => ({ mode: history.readMode(app.getPath('userData')), active: historyMode }));
+register('set-orchestrator-only', connections.setOrchestratorOnly);
+register('set-subscription-speed', connections.setSubscriptionSpeed);
+register('history-mode', () => ({ mode: history.readMode(app.getPath('userData')), active: history.activeMode() }));
 register('set-history-mode', mode => history.writeMode(app.getPath('userData'), mode));
+async function saveProxy(input, { onlyRestartIfChanged = false } = {}) {
+  const state = await proxy.saveProxySettings(input, { restart: !proxyRecovery, onlyRestartIfChanged });
+  if (!proxyRecovery) return state;
+  return { ...state, activeSummary: '代理设置已保存，请退出并重新打开 Lab。' };
+}
+register('proxy-state', () => proxy.getProxyState({ startupRecovery: proxyRecovery }));
+register('set-proxy', input => saveProxy(input));
+register('refresh-proxy', () => saveProxy({ mode: 'system' }, { onlyRestartIfChanged: true }));
+register('mcp-sync-mode', () => mcpSync.getSyncState(app.getPath('userData')));
+register('set-mcp-sync-mode', mode => {
+  const userData = app.getPath('userData');
+  mcpSync.writeMode(userData, mode);
+  return mcpSync.getSyncState(userData);
+});
+function assertMcpManualImportAllowed(userData) {
+  if (mcpSync.activeMode() === 'shared' || mcpSync.readMode(userData) === 'shared') {
+    throw new Error('已开启全局 MCP 同步，切回「独立」并重启 Lab 后才能手动导入。');
+  }
+}
+register('mcp-import-preview', text => {
+  const userData = app.getPath('userData');
+  assertMcpManualImportAllowed(userData);
+  return mcpImport.inspectMcpJson(text, userData);
+});
+register('mcp-import-apply', (text, previewId, names) => {
+  const userData = app.getPath('userData');
+  assertMcpManualImportAllowed(userData);
+  return mcpImport.importMcpJson(text, previewId, names, userData);
+});
+register('open-lab-config-dir', async () => {
+  const directory = mcpImport.ensureMcpConfigDir(app.getPath('userData'));
+  if (await shell.openPath(directory)) throw new Error('无法打开 Lab 配置目录。');
+});
+register('show-cloud-inventory', () => showCloudInventory());
+register('export-errors', () => showErrorExport());
+register('check-for-updates', () => require('./updater-desktop.cjs').handleMenuClick());
 register('test', async (id, mode) => {
   if (pendingTest) throw new Error('正在测试连接。');
   const controller = new AbortController();
   pendingTest = controller;
-  let text = '';
   try {
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]);
     const connection = await connections.resolveConnection(id, signal);
@@ -125,24 +269,20 @@ register('test', async (id, mode) => {
       const result = await probeTools(connection, signal);
       return (result.ok ? '工具测试通过。' : '工具测试未通过。') + result.message;
     }
-    await generate({
-      connection,
-      request: { contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }] },
-      signal,
-      onChunk: chunk => {
-        for (const part of chunk.candidates?.[0]?.content?.parts || []) {
-          if (part.text && !part.thought) text += part.text;
-        }
-      },
-    });
-    if (!text.trim()) throw new Error('服务没有返回文本。');
-    return text.trim().slice(0, 200);
+    const speed = subscriptionSpeed(mode);
+    if (speed) {
+      if (connection.authType !== 'siwc' || !connection[speed.field]) {
+        throw new Error(`请先为这个订阅模型勾选「同时提供 ${speed.label} 版」。`);
+      }
+      return await probeChat(connection, signal, { serviceTier: speed.id });
+    }
+    return await probeChat(connection, signal);
   } finally {
     pendingTest = undefined;
   }
 });
 
-function openConnections() {
+function openConnectionsWindow() {
   if (settingsWindow) {
     settingsWindow.show();
     settingsWindow.focus();
@@ -157,10 +297,12 @@ function openConnections() {
       sandbox: true, nodeIntegration: false, contextIsolation: true,
     },
   });
+  require('../hubWindows').registerAuxWindow(settingsWindow);
   if (process.platform === 'win32' || process.platform === 'linux') settingsWindow.setMenu(null);
   settingsWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   settingsWindow.webContents.on('will-navigate', event => event.preventDefault());
   settingsWindow.on('closed', () => {
+    pendingRestore?.abort();
     pendingTest?.abort();
     pendingSignIn?.abort();
     discovery?.abort();
@@ -169,24 +311,37 @@ function openConnections() {
   void settingsWindow.loadFile(settingsFile);
 }
 
+function openConnections(tab) {
+  if (!proxyRecovery && labShell.openInHub({ tab: tab || (powertoolsEnabled ? 'quota' : 'accounts') })) {
+    return;
+  }
+  openConnectionsWindow();
+}
+
+function openProxyRecovery(message) {
+  proxyRecovery = true;
+  openConnectionsWindow();
+  return dialog.showMessageBox(settingsWindow, {
+    type: 'warning', title: '语言服务未启动', message,
+    detail: '请在「网络代理」中保存设置，然后退出并重新打开 Lab。',
+  });
+}
+
 function showCloudInventory() {
   const file = inventoryPath();
   if (fs.existsSync(file)) shell.showItemInFolder(file);
   else void shell.openPath(path.dirname(file));
 }
 
-function showModelDiagnostics() {
-  exportModelDiagnostics().then(file => shell.showItemInFolder(file), error => {
-    require('electron').dialog.showErrorBox('无法导出模型诊断', error.message);
-  });
-}
+const menuHandlers = {
+  Connections: () => openConnections(),
+  CloudInventory: showCloudInventory,
+  ExportErrors: showErrorExport,
+  CheckForUpdates: () => require('./updater-desktop.cjs').handleMenuClick(),
+};
 
 function labMenuItems() {
-  return [
-    { id: 'agy-lab-connections', label: '账号与模型连接…', click: openConnections },
-    { id: 'agy-lab-cloud-inventory', label: '显示云端请求清单', click: showCloudInventory },
-    { id: 'agy-lab-model-diagnostics', label: '导出模型诊断', click: showModelDiagnostics },
-  ];
+  return menuActions.map(({ actionId, menuId, label }) => ({ id: menuId, label, click: menuHandlers[actionId] }));
 }
 
 function addModelMenu(menu) {
@@ -207,5 +362,5 @@ function registerLinuxDesktop() {
   void registerDesktop().catch(error => console.warn('[agy-lab] Could not register agy-lab://:', error.message));
 }
 
-const linuxDesktopAction = createDesktopAction(openConnections);
-module.exports = { addModelMenu, addTrayMenu, registerLinuxDesktop, linuxDesktopAction };
+const linuxDesktopAction = createDesktopAction(menuHandlers);
+module.exports = { addModelMenu, addTrayMenu, registerLinuxDesktop, linuxDesktopAction, openProxyRecovery };

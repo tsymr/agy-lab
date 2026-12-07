@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
+const { mockUpstream } = require('./helpers/upstream-http.cjs');
 
 test('adds discovered models with an existing connection credential', context => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-connection-test-'));
@@ -79,6 +80,12 @@ test('adds discovered models with an existing connection credential', context =>
   assert.equal(connections.getConnection(same.id).wireApi, 'responses');
   assert.equal(connections.setWireApi(same.id, 'chat').wireApi, undefined);
   assert.throws(() => connections.setWireApi(same.id, 'messages'), /接口格式无效/);
+  // Where a model is listed is the user's choice and survives a refetch.
+  assert.equal(connections.setOrchestratorOnly(same.id, true).orchestratorOnly, true);
+  connections.saveDiscoveredModels({ connectionId: source.id, models: [{ id: 'new-model' }] });
+  assert.equal(described().orchestratorOnly, true);
+  assert.equal(connections.setOrchestratorOnly(same.id, false).orchestratorOnly, undefined);
+  assert.throws(() => connections.setOrchestratorOnly(same.id, 'yes'), /显示位置无效/);
 });
 
 test('keeps SIWC and API key connections separate for the same model', async context => {
@@ -97,7 +104,7 @@ test('keeps SIWC and API key connections separate for the same model', async con
     };
     connections = require(modulePath);
   } finally { Module._load = originalLoad; delete require.cache[modulePath]; }
-  const accounts = require('../lab/siwc-accounts.cjs');
+  const accounts = require('../lab/siwc-desktop.cjs');
   const baseUrl = 'https://api.openai.com/v1';
   const models = [{ id: 'gpt-5.4' }];
   const [key] = connections.saveDiscoveredModels({ baseUrl, apiKey: 'test-key', models });
@@ -115,10 +122,35 @@ test('keeps SIWC and API key connections separate for the same model', async con
   assert.deepEqual(await connections.resolveConnection(subscription.id, signal), {
     id: subscription.id, model: 'gpt-5.4', authType: 'siwc', baseUrl, contextTokens: 512000, apiKey: 'test-oauth-token',
   });
-  context.mock.method(globalThis, 'fetch', async (url, init) => {
+  mockUpstream(context, async (url, init) => {
     assert.equal(url, baseUrl + '/models');
     assert.equal(init.headers.authorization, 'Bearer test-oauth-token');
     return Response.json({ models: [{ slug: 'gpt-5.4', visibility: 'list' }] });
   });
   assert.deepEqual(await connections.discoverModels({ authType: 'siwc' }, signal), [{ id: 'gpt-5.4' }]);
+
+  const speeds = () => connections.describeConnections().find(row => row.id === subscription.id).speedOptions;
+  assert.deepEqual(speeds().map(({ enabled }) => enabled), [false, false]);
+  assert.throws(() => connections.setSubscriptionSpeed(key.id, 'ultrafast', true), /仅适用于 ChatGPT 订阅/);
+  assert.throws(() => connections.setSubscriptionSpeed(subscription.id, 'fast', 'true'), /设置无效/);
+  assert.throws(() => connections.setSubscriptionSpeed(subscription.id, 'priority', true), /设置无效/);
+  assert.equal(connections.setSubscriptionSpeed(subscription.id, 'fast', true).fastMode, true);
+  assert.equal(connections.setSubscriptionSpeed(subscription.id, 'ultrafast', true).ultraFastMode, true);
+  const [refreshed, sibling] = connections.saveDiscoveredModels({
+    connectionId: subscription.id, models: [{ id: 'gpt-5.4' }, { id: 'gpt-6-luna' }],
+  });
+  assert.equal(refreshed.fastMode, true);
+  assert.equal(refreshed.ultraFastMode, true);
+  assert.equal(sibling.fastMode, undefined);
+  assert.equal(sibling.ultraFastMode, undefined);
+  const resolved = await connections.resolveConnection(subscription.id, signal);
+  assert.equal(resolved.fastMode, true);
+  assert.equal(resolved.ultraFastMode, true);
+  assert.equal(connections.setSubscriptionSpeed(subscription.id, 'fast', false).fastMode, undefined);
+  assert.deepEqual(speeds(), [
+    { id: 'fast', label: 'Fast', enabled: false }, { id: 'ultrafast', label: 'Ultra Fast', enabled: true },
+  ]);
+  assert.equal((await connections.resolveConnection(subscription.id, signal)).ultraFastMode, true);
+  assert.equal(connections.setSubscriptionSpeed(subscription.id, 'ultrafast', false).ultraFastMode, undefined);
+  assert.equal((await connections.resolveConnection(subscription.id, signal)).ultraFastMode, undefined);
 });

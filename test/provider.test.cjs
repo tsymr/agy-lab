@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { generate } = require('../lab/provider.cjs');
+const { generate, requestFor } = require('../lab/provider.cjs');
 
 async function serverFor(handler, context) {
   const server = http.createServer(handler);
@@ -156,6 +156,64 @@ test('rejects invalid tool arguments and an unfinished stream', async (context) 
   await assert.rejects(generate(options), /before a finish event/);
 });
 
+test('reports truncation and filtering with usage even when tool arguments are incomplete', async context => {
+  const reasons = ['length', 'content_filter'];
+  const baseUrl = await serverFor((request, response) => {
+    request.resume();
+    sendEvents(response, [
+      streamEvent({ tool_calls: [{ index: 0, id: 'call_a', function: { name: 'read_file', arguments: '{"path":' } }] }),
+      streamEvent({}, reasons.shift()),
+      { choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } },
+      '[DONE]',
+    ]);
+  }, context);
+
+  for (const reason of ['MAX_TOKENS', 'SAFETY']) {
+    const chunks = [];
+    await generate({ connection: { baseUrl, model: 'test' }, request: {
+      contents: [{ role: 'user', parts: [{ text: 'Read the file.' }] }],
+      tools: [{ functionDeclarations: [{ name: 'read_file' }] }],
+    }, onChunk: chunk => chunks.push(chunk) });
+    assert.equal(chunks.length, 2);
+    assert.deepEqual(chunks[0].candidates[0], { index: 0, content: { role: 'model', parts: [] }, finishReason: reason });
+    assert.equal(chunks[1].usageMetadata.totalTokenCount, 15);
+  }
+});
+
+test('keeps short gateway error explanations and ignores pages and raw payloads', async context => {
+  const replies = [
+    { type: 'text/plain; charset=utf-8', body: 'No available upstream for test-provider-key', detail: /No available upstream/ },
+    { type: 'application/json', body: JSON.stringify('Provider currently overloaded'), detail: /Provider currently overloaded/ },
+    { type: 'text/html', body: '<html><p>private-page</p></html>' },
+    { type: 'text/plain', body: '<!DOCTYPE html><html><p>private-page</p></html>' },
+    { type: 'application/json', body: JSON.stringify({ messages: [{ content: 'private-request' }] }) },
+    { type: 'text/plain', body: 'Gateway failed. Request body: {"messages":["private-request"]}', detail: /Gateway failed/ },
+    { type: 'text/plain', body: 'private-oversized-body' + '.'.repeat(16 * 1024) },
+  ];
+  let next = 0;
+  const baseUrl = await serverFor((request, response) => {
+    request.resume();
+    const { type, body } = replies[next++];
+    response.writeHead(503, { 'content-type': type, 'x-request-id': 'req-gateway' });
+    response.write(body);
+    response.end();
+  }, context);
+  const options = {
+    connection: { baseUrl, model: 'local-model', apiKey: 'test-provider-key' },
+    request: { contents: [] },
+    onChunk() {},
+  };
+
+  for (const { detail } of replies) {
+    await assert.rejects(generate(options), error => {
+      assert.match(error.message, /HTTP 503.*request_id=req-gateway/);
+      if (detail) assert.match(error.message, detail);
+      assert.doesNotMatch(error.message, /test-provider-key|private-page|private-request|private-oversized-body/);
+      return true;
+    });
+  }
+});
+
 test('does not follow redirects', async (context) => {
   const baseUrl = await serverFor((request, response) => {
     request.resume();
@@ -212,12 +270,51 @@ test('asks for streamed usage and reads DeepSeek cache hits', async (context) =>
 });
 
 test('names Lab and the conversation to third parties, and keeps the subscription headers', () => {
-  const { clientHeaders } = require('../lab/provider-wire.cjs');
+  const { clientHeaders, generationSession } = require('../lab/provider-wire.cjs');
   assert.deepEqual(clientHeaders({ baseUrl: 'https://api.x.ai/v1' }, 'agy-lab-s'),
     { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s', 'x-grok-conv-id': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://opencode.ai/zen/go/v1' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s', 'x-opencode-session': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://zen.opencode.ai/v1' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s', 'x-opencode-session': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://evil-opencode.ai/v1' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'http://opencode.ai/zen/go/v1' }, 'agy-lab-s'),
+    { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s' });
   assert.deepEqual(clientHeaders({ baseUrl: 'http://127.0.0.1:3425/v1' }, 'agy-lab-s'),
     { 'user-agent': 'agy-lab', 'x-session-id': 'agy-lab-s' });
   assert.deepEqual(clientHeaders({ baseUrl: 'https://api.deepseek.com' }, undefined), { 'user-agent': 'agy-lab' });
+  assert.deepEqual(clientHeaders({ baseUrl: 'https://opencode.ai/zen/go/v1' }, undefined), { 'user-agent': 'agy-lab' });
   assert.deepEqual(clientHeaders({ baseUrl: 'https://chatgpt.com/backend-api/codex', authType: 'siwc' }, 'agy-lab-s'), { 'session-id': 'agy-lab-s' });
   assert.deepEqual(clientHeaders({ baseUrl: 'https://chatgpt.com/backend-api/codex', authType: 'siwc' }, undefined), {});
+
+  assert.equal(generationSession({ baseUrl: 'https://opencode.ai/zen/go/v1' }, 'agy-lab-s'), 'agy-lab-s');
+  assert.match(generationSession({ baseUrl: 'https://opencode.ai/zen/go/v1' }, undefined), /^agy-lab-[0-9a-f-]{36}$/);
+  assert.equal(generationSession({ baseUrl: 'https://api.deepseek.com' }, undefined), undefined);
+  assert.equal(generationSession({ baseUrl: 'https://chatgpt.com/backend-api/codex', authType: 'siwc' }, undefined), undefined);
+});
+
+test('accepts a last event without a blank line and still rejects a truncated stream', async (context) => {
+  const finish = `data: ${JSON.stringify(streamEvent({ content: 'OK' }, 'stop'))}\n\n`;
+  const bodies = [finish + 'data: [DONE]\n', finish + 'data: [DONE]', `data: ${JSON.stringify(streamEvent({ content: 'OK' }))}\n\ndata: {"choi`];
+  const baseUrl = await serverFor((request, response) => {
+    request.resume();
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end(bodies.shift());
+  }, context);
+  const send = () => generate({ connection: { baseUrl, model: 'm' }, onChunk() {},
+    request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] } });
+  await send();
+  await send();
+  await assert.rejects(send(), /invalid stream data/);
+});
+
+test('names the output limit as official OpenAI models require', () => {
+  const request = { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 100 } };
+  const limits = baseUrl => {
+    const { max_tokens, max_completion_tokens } = requestFor({ model: 'gpt-6-luna', baseUrl }, request);
+    return { max_tokens, max_completion_tokens };
+  };
+  assert.deepEqual(limits('https://api.openai.com/v1'), { max_tokens: undefined, max_completion_tokens: 100 });
+  assert.deepEqual(limits('https://gateway.example.test/v1'), { max_tokens: 100, max_completion_tokens: undefined });
 });

@@ -2,10 +2,10 @@
 
 import json
 import shutil
-import struct
 from pathlib import Path
 
-from bundle_base import PROJECT_ROOT, sha256_file
+from bundle_base import PROJECT_ROOT
+from bundle_binary import ElfX64Image, sha256_file
 from bundle_context import (
     WINDOWS_CAP_ORIGINAL,
     WINDOWS_CAP_SEQUENCE,
@@ -13,64 +13,22 @@ from bundle_context import (
     X64ContextCapPatch,
     patch_x64_cap,
 )
-from bundle_login import X64Layout, X64LeaPatch, X64LengthPatch, patch_x64_layout
+from bundle_login import X64Layout, X64LeaPatch, X64LengthPatch, X64Pointer, patch_x64_layout
 from renderer_patch import patch_renderer
 
 
 LINUX_SERVER_NAME = "language_server"
 BUNDLED_SERVER_NAME = "language_server-linux-x64"
-LINUX_X64_SERVER_SHA256 = {"2.36.0": "d76a6d8b8d798799f4e4cf0a99bc6a39352f4e929b649271acb3e3efd76a902d"}
+LINUX_X64_SERVER_SHA256 = {
+    "2.36.0": "d76a6d8b8d798799f4e4cf0a99bc6a39352f4e929b649271acb3e3efd76a902d",
+    "2.37.0": "1c572c0fdcf24d5d85d9a9daf97f631ed7265b4b8af3d9702fdf62041cb2369b",
+    "2.38.0": "d1bd1a7b41e6e55a0680a2a4fd967307510a014046456b8ed0d6fe30ffed1607",
+}
 
 
-class ElfX64Image:
-    def __init__(self, stream):
-        self.stream = stream
-        stream.seek(0)
-        header = stream.read(64)
-        if len(header) != 64 or header[:4] != b"\x7fELF" or header[4] != 2 or header[5] != 1:
-            raise ValueError("expected a 64-bit little-endian ELF language server")
-        if struct.unpack_from("<H", header, 18)[0] != 62:
-            raise ValueError("expected an x86-64 ELF language server")
-        program_offset = struct.unpack_from("<Q", header, 32)[0]
-        entry_size, program_count = struct.unpack_from("<HH", header, 54)
-        if entry_size < 56 or program_count == 0:
-            raise ValueError("truncated ELF program header table")
-        self.filesz = None
-        for index in range(program_count):
-            stream.seek(program_offset + index * entry_size)
-            program = stream.read(56)
-            if len(program) != 56:
-                raise ValueError("truncated ELF program header table")
-            program_type = struct.unpack_from("<I", program)[0]
-            if program_type != 1:
-                continue
-            offset = struct.unpack_from("<Q", program, 8)[0]
-            vaddr = struct.unpack_from("<Q", program, 16)[0]
-            filesz = struct.unpack_from("<Q", program, 32)[0]
-            if offset != 0 or vaddr != 0:
-                raise ValueError("expected the first ELF PT_LOAD to map file offset zero at virtual address zero")
-            self.filesz = filesz
-            break
-        if self.filesz is None:
-            raise ValueError("expected an ELF PT_LOAD segment")
-
-    def check_range(self, rva, size):
-        if rva < 0 or rva + size > self.filesz:
-            raise ValueError(f"ELF file range {rva:#x}+{size:#x} is outside the first PT_LOAD")
-
-    def read_rva(self, rva, size):
-        self.check_range(rva, size)
-        self.stream.seek(rva)
-        return self.stream.read(size)
-
-    def write_rva(self, rva, data):
-        self.check_range(rva, len(data))
-        self.stream.seek(rva)
-        self.stream.write(data)
-
-
-# The cave is inside the 921-byte run of 0xCC trap padding the linker emits
-# before the page boundary at 0x910D000.
+# Each cave sits in linker trap padding before a .text page boundary:
+# 0x910D000 in 2.36.0, 0x9180000 in 2.37.0 and 0x9567000 in 2.38.0. The 2.38.0 service
+# name headers are filled by R_X86_64_RELATIVE relocations (see ElfX64Image).
 LINUX_X64_LAYOUTS = {
     "2.36.0": X64Layout(
         cave_rva=0x910CD00,
@@ -109,6 +67,71 @@ LINUX_X64_LAYOUTS = {
             ),
         ),
     ),
+    "2.37.0": X64Layout(
+        cave_rva=0x917FD00,
+        account_rva=0x917FD00,
+        fallback_rva=0x917FD0C,
+        plugin_rva=0x917FD15,
+        original_account_rva=0x4F2BB83,
+        original_fallback_rva=0x4ECBF86,
+        original_plugin_rva=0x4FD4218,
+        loads=(
+            X64LeaPatch(0x8855617, "488d1565656dfc", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x68B4F66, "488d15166c67fe", "account", "authstore.pluginFallbackPath"),
+            X64LeaPatch(0x68B61B1, "488d15cb5967fe", "account", "authstore.scopeFilePath"),
+            X64LeaPatch(0x840E900, "488d157fd6abfc", "fallback", "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LeaPatch(0x844B726, "488d155908a8fc", "fallback", "codeassistclient.NewFileTokenStorage"),
+            X64LeaPatch(0x68B42D3, "488d0d3eff71fe", "plugin", "authstore.pluginKeychain.Get"),
+            X64LeaPatch(0x68B4338, "488d35d9fe71fe", "plugin", "authstore.pluginKeychain.Set"),
+            X64LeaPatch(0x68B4393, "488d0d7efe71fe", "plugin", "authstore.pluginKeychain.Delete"),
+            X64LeaPatch(0x68B4BB9, "488d1d58f671fe", "plugin", "authstore.keychainAvailable"),
+            X64LeaPatch(0x68B789E, "488d0d73c971fe", "plugin", "authstore.(*pluginKeychain).Delete"),
+            X64LeaPatch(0x68B78FE, "488d0d13c971fe", "plugin", "authstore.(*pluginKeychain).Get"),
+            X64LeaPatch(0x68B7969, "488d35a8c871fe", "plugin", "authstore.(*pluginKeychain).Set"),
+        ),
+        length_loads=(
+            X64LengthPatch(
+                0x840E8F7,
+                "48c744247007000000",
+                5,
+                "codeassistclient.DefaultKeyringMarkerPath",
+            ),
+            X64LengthPatch(
+                0x844B71D,
+                "48c744245007000000",
+                5,
+                "codeassistclient.NewFileTokenStorage",
+            ),
+        ),
+    ),
+    "2.38.0": X64Layout(
+        cave_rva=0x9566D00,
+        account_rva=0x9566D00,
+        fallback_rva=0x9566D0C,
+        plugin_rva=0x9566D15,
+        byok_rva=0x9566D29,
+        original_account_rva=0x50F1459,
+        original_fallback_rva=0x509140E,
+        original_plugin_rva=0x519A728,
+        original_byok_rva=0x5163698,
+        loads=(
+            X64LeaPatch(0x8BD542B, "488d0d27c051fc", "account", "authclient.NewAuthClient"),
+            X64LeaPatch(0x6B2E1E6, "488d156c325cfe", "account", "authstore.pluginFallbackPath"),
+            X64LeaPatch(0x6B2F951, "488d15011b5cfe", "account", "authstore.scopeFilePath"),
+            X64LeaPatch(0x6B2E6E6, "488d156c2d5cfe", "account", "authstore.geminiAPIKeyFallbackPath"),
+            X64LeaPatch(0x8769B00, "488d15077992fc", "fallback", "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LeaPatch(0x87A9466, "488d15a17f8efc", "fallback", "codeassistclient.NewFileTokenStorage"),
+            X64LeaPatch(0x6B2DE39, "488d1de8c866fe", "plugin", "authstore.keychainAvailable"),
+        ),
+        length_loads=(
+            X64LengthPatch(0x8769AF7, "48c744247007000000", 5, "codeassistclient.DefaultKeyringMarkerPath"),
+            X64LengthPatch(0x87A945D, "48c744245007000000", 5, "codeassistclient.NewFileTokenStorage"),
+        ),
+        pointers=(
+            X64Pointer(0x9E3A6E0, "plugin", "authstore.newUnscopedPluginAuthStore"),
+            X64Pointer(0x9E3A6F0, "byok", "authstore.NewGeminiAPIKeyStore"),
+        ),
+    ),
 }
 
 LINUX_X64_CAP_PATCHES = {
@@ -116,6 +139,18 @@ LINUX_X64_CAP_PATCHES = {
         sequence_rva=0x70766BE,
         sequence_hex=WINDOWS_CAP_SEQUENCE,
         cap_rva=0x70766CD,
+        original_hex=WINDOWS_CAP_ORIGINAL,
+    ),
+    "2.37.0": X64ContextCapPatch(
+        sequence_rva=0x70AEF3E,
+        sequence_hex=WINDOWS_CAP_SEQUENCE,
+        cap_rva=0x70AEF4D,
+        original_hex=WINDOWS_CAP_ORIGINAL,
+    ),
+    "2.38.0": X64ContextCapPatch(
+        sequence_rva=0x734B1DE,
+        sequence_hex=WINDOWS_CAP_SEQUENCE,
+        cap_rva=0x734B1ED,
         original_hex=WINDOWS_CAP_ORIGINAL,
     ),
 }

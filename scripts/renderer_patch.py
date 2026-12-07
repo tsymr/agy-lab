@@ -6,17 +6,16 @@ import struct
 import zlib
 from pathlib import Path
 
-
-# The role filter's effort-suffix regex is renamed by the minifier between releases.
-ROLE_FILTER = re.compile(r'd\.has\(f\.modelId\.replace\(([A-Za-z_$][\w$]*),""\)\)')
+from renderer_roles import patch_source as patch_orchestrator, replace_one
 
 
 def patch_source(source):
-    # Native external models are not in the server's Orchestrator role list; allow them in both roles.
-    matches = ROLE_FILTER.findall(source)
-    if len(matches) != 1:
-        raise RuntimeError(f"Unsupported runtime: expected one native external Orchestrator roles, found {len(matches)}")
-    return ROLE_FILTER.sub(r'(\g<0>||f.modelId.startsWith("agy-ext-"))', source)
+    source = patch_orchestrator(source)
+    # Keep the native account preference and local switch; only default an absent value to on.
+    return replace_one(
+        source, r'(?<![\w$])([\w$]+\?\.get\("contextUsageIndicatorEnabled"\))==="true"',
+        r'(\1??"true")==="true"', "context and quota indicator default",
+    )
 
 
 def find_renderer(binary):
@@ -63,7 +62,8 @@ def patch_renderer(binary_path):
             source = zlib.decompress(binary[data_start:data_start + size], -15).decode("utf-8")
             patched = patch_source(source)
             updated = patched.encode("utf-8")
-            compressed = zlib.compress(updated, level=9, wbits=-15)
+            compressor = zlib.compressobj(level=9, wbits=-15)
+            compressed = compressor.compress(updated) + compressor.flush()
             if len(compressed) > size:
                 raise RuntimeError("Patched renderer no longer fits in the language server")
             metadata = struct.pack("<III", zlib.crc32(updated), len(compressed), len(updated))

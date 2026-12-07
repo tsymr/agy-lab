@@ -7,9 +7,10 @@ const { app, safeStorage } = require('electron');
 const { normalizeBaseUrl } = require('./provider.cjs');
 const { REASONING_EFFORTS, discoverModels: fetchModels, normalizeReasoningEfforts } = require('./model-discovery.cjs');
 const { effortsFor, wireApiChoosable } = require('./reasoning.cjs');
+const { SUBSCRIPTION_SPEEDS, subscriptionSpeed } = require('./subscription-speed.cjs');
 
 const siwc = require('./siwc.cjs');
-const accounts = require('./siwc-accounts.cjs');
+const accounts = require('./siwc-desktop.cjs');
 const { DEFAULT_CONTEXT_TOKENS, contextTokensOf } = require('./native-models.cjs');
 
 function filename() {
@@ -28,15 +29,23 @@ function write(rows) {
   fs.renameSync(file + '.tmp', file);
 }
 
-function publicRow({ id, model, baseUrl, reasoningEfforts, effortOverride, authType, contextTokens, wireApi }) {
-  return {
+function publicRow(row) {
+  const { id, model, baseUrl, reasoningEfforts, effortOverride, authType, contextTokens, wireApi, orchestratorOnly } = row;
+  const result = {
     id, model, baseUrl: authType === 'siwc' ? siwc.SIWC_RESOURCE_URL : baseUrl,
     contextTokens: contextTokens || DEFAULT_CONTEXT_TOKENS,
-    ...(authType === 'siwc' ? { authType } : {}),
     ...(wireApi ? { wireApi } : {}),
+    ...(orchestratorOnly ? { orchestratorOnly } : {}),
     ...(reasoningEfforts?.length ? { reasoningEfforts } : {}),
     ...(effortOverride ? { effortOverride } : {}),
   };
+  if (authType === 'siwc') {
+    result.authType = authType;
+    for (const { field } of SUBSCRIPTION_SPEEDS) {
+      if (row[field] === true) result[field] = true;
+    }
+  }
+  return result;
 }
 
 function listConnections() {
@@ -67,6 +76,9 @@ function setContextTokens(id, value) {
 function describeConnections() {
   return listConnections().map(row => ({
     ...row, efforts: effortsFor(row), customEfforts: Boolean(row.effortOverride), wireApiChoosable: wireApiChoosable(row),
+    ...(row.authType === 'siwc' && {
+      speedOptions: SUBSCRIPTION_SPEEDS.map(({ id, field, label }) => ({ id, label, enabled: row[field] === true })),
+    }),
   }));
 }
 
@@ -99,6 +111,32 @@ function setWireApi(id, value) {
   return publicRow(row);
 }
 
+// Offers a model as an Orchestrator role only, without listing it in the conversation picker.
+// The catalogue picks it up on restart.
+function setOrchestratorOnly(id, enabled) {
+  if (typeof enabled !== 'boolean') throw new Error('模型显示位置无效。');
+  const rows = records();
+  const row = rows.find(item => item.id === id);
+  if (!row) throw new Error('该连接已移除。');
+  if (enabled) row.orchestratorOnly = true;
+  else delete row.orchestratorOnly;
+  write(rows);
+  return publicRow(row);
+}
+
+function setSubscriptionSpeed(id, selection, enabled) {
+  const speed = subscriptionSpeed(selection);
+  if (!speed || typeof enabled !== 'boolean') throw new Error('速度档位设置无效。');
+  const rows = records();
+  const row = rows.find(item => item.id === id);
+  if (!row) throw new Error('该连接已移除。');
+  if (row.authType !== 'siwc') throw new Error('此设置仅适用于 ChatGPT 订阅连接。');
+  if (enabled) row[speed.field] = true;
+  else delete row[speed.field];
+  write(rows);
+  return publicRow(row);
+}
+
 function removeConnection(id) {
   write(records().filter(item => item.id !== id));
 }
@@ -107,7 +145,14 @@ async function resolveConnection(id, signal) {
   const row = records().find(item => item.id === id);
   if (!row) throw new Error('该连接已移除。');
   if (row.authType !== 'siwc') return getConnection(id);
-  return { ...publicRow(row), apiKey: await accounts.getAccessToken(signal) };
+  let active = null;
+  try { active = accounts.getActiveAccount?.() || null; } catch { /* Test mocks may stub only getAccessToken. */ }
+  return {
+    ...publicRow(row),
+    apiKey: await accounts.getAccessToken(signal),
+    ...(active?.id ? { siwcAccountId: active.id } : {}),
+    ...(active?.email ? { siwcAccountEmail: active.email } : {}),
+  };
 }
 
 async function discoverModels(input, signal) {
@@ -164,6 +209,6 @@ function saveDiscoveredModels({ connectionId, baseUrl, apiKey, models, authType 
 
 module.exports = {
   listConnections, describeConnections, getConnection, resolveConnection, removeConnection, setContextTokens,
-  setReasoningEfforts, setWireApi,
+  setReasoningEfforts, setWireApi, setOrchestratorOnly, setSubscriptionSpeed,
   discoverModels, saveDiscoveredModels,
 };

@@ -6,6 +6,10 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const { once } = require('node:events');
+const { Readable } = require('node:stream');
+const { setImmediate: nextTurn } = require('node:timers/promises');
+const { createGzip } = require('node:zlib');
 const { expectProbe, startCloudProxy } = require('../lab/cloud-proxy.cjs');
 
 async function listen(server) {
@@ -13,7 +17,7 @@ async function listen(server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function fixture(context, handler) {
+async function fixture(context, handler, external) {
   const received = [];
   const upstream = http.createServer(async (request, response) => {
     const chunks = [];
@@ -24,7 +28,7 @@ async function fixture(context, handler) {
   const origin = await listen(upstream);
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cloud-proxy-test-'));
   const inventoryFile = path.join(directory, 'inventory.json');
-  const proxy = await startCloudProxy({ upstream: origin + '/', inventoryFile });
+  const proxy = await startCloudProxy({ upstream: origin + '/', inventoryFile, external });
   context.after(async () => {
     await proxy.close();
     upstream.closeAllConnections();
@@ -129,6 +133,39 @@ test('stops the upstream request when the client disconnects', async context => 
   await closedUpstream;
 });
 
+test('persists usage from an interrupted external stream before closing the proxy', async context => {
+  const external = {
+    matches: model => model === 'fixture',
+    async handle(_envelope, response) {
+      const closed = once(response, 'close');
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write('data: model working\n\n');
+      await closed;
+      await nextTurn();
+      return {
+        cancelled: true, postAttempts: 1, usageReports: 1, usage: { promptTokenCount: 10000 },
+        shape: { system: 'sys', tools: 'tools', systemSections: [], toolList: [] },
+      };
+    },
+  };
+  const { proxy, inventoryFile, received } = await fixture(context, (_request, response) => response.end('{}'), external);
+  const response = await fetch(proxy.url + '/v1internal:streamGenerateContent', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"model":"fixture","request":{}}',
+  });
+  const reader = response.body.getReader();
+  assert.equal(response.status, 200);
+  assert.equal((await reader.read()).done, false);
+  await proxy.close();
+  assert.equal(received.length, 0);
+
+  const [saved] = JSON.parse(fs.readFileSync(inventoryFile, 'utf8')).requests;
+  assert.deepEqual(saved.statuses, { aborted: 1 });
+  const [call] = saved.recentCalls;
+  assert.deepEqual([call.cancelled, call.postAttempts, call.usageReports, call.promptTokens], [true, 1, 1, 10000]);
+  const report = fs.readFileSync(path.join(path.dirname(inventoryFile), 'external-calls.jsonl'), 'utf8');
+  assert.deepEqual(JSON.parse(report.trim().split('\n').at(-1)), { path: saved.path, ...call });
+});
+
 test('never forwards to a host named in the request line', async context => {
   const { proxy, received } = await fixture(context, (_request, response) => response.end('{}'));
   const port = new URL(proxy.url).port;
@@ -144,4 +181,48 @@ test('never forwards to a host named in the request line', async context => {
     assert.equal(status, 400);
   }
   assert.equal(received.length, 0);
+});
+
+test('rejects oversized catalogue and compressed experiment responses before rewriting', async context => {
+  const cataloguePath = '/v1internal:fetchAvailableModels';
+  const experimentsPath = '/v1internal:listExperiments';
+  function* largeDocument() {
+    const padding = Buffer.alloc(1024 * 1024, 0x20);
+    for (let i = 0; i < 64; i++) yield padding;
+    yield Buffer.from('{}');
+  }
+  const rewrite = context.mock.fn(document => document);
+  const { proxy } = await fixture(context, (request, response) => {
+    response.setHeader('content-type', 'application/json');
+    const body = Readable.from(largeDocument());
+    if (request.url === experimentsPath) {
+      response.setHeader('content-encoding', 'gzip');
+      body.pipe(createGzip()).pipe(response);
+    } else {
+      body.pipe(response);
+    }
+  }, { matches: () => false, rewriteCatalogue: rewrite, rewriteExperiments: rewrite });
+
+  for (const path of [cataloguePath, experimentsPath]) {
+    const response = await fetch(proxy.url + path, { method: 'POST', body: '{}' });
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error.message, /proxy limit/);
+    assert.deepEqual(proxy.inventory.snapshot().find(row => row.path === path).statuses, { 502: 1 });
+  }
+  assert.equal(rewrite.mock.callCount(), 0);
+});
+
+test('refuses requests from web pages, including rebound host names', async context => {
+  const { proxy, received } = await fixture(context, (_request, response) => response.end('ok'));
+  const { port } = new URL(proxy.url);
+  const send = headers => new Promise((resolve, reject) => {
+    http.request({ host: '127.0.0.1', port, path: '/v1internal:test', method: 'POST', headers }, response => {
+      response.resume();
+      resolve(response.statusCode);
+    }).on('error', reject).end('{}');
+  });
+  assert.equal(await send({ origin: 'https://page.example.test', 'content-type': 'text/plain; x=json' }), 403);
+  assert.equal(await send({ host: `rebound.example.test:${port}` }), 403);
+  assert.equal(received.length, 0);
+  assert.equal(await send({}), 200);
 });

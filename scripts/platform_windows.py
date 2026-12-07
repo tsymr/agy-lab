@@ -11,13 +11,17 @@ import tempfile
 from pathlib import Path
 
 from bundle_base import (
-    ANTIGRAVITY_2360_ASAR_SHA256, ANTIGRAVITY_UNPACKED_TREE_SHA256,
-    DEFAULT_CHECKSUMS, DISPLAY_NAME, PROJECT_ROOT, bundle_chinese, extract_zip_safely,
-    find_asar, install_lab, run, sha256_file, tree_sha256, verified_electron_archive,
+    ANTIGRAVITY_2360_ASAR_SHA256, ANTIGRAVITY_2370_ASAR_SHA256, ANTIGRAVITY_2380_ASAR_SHA256,
+    ANTIGRAVITY_UNPACKED_TREE_SHA256,
+    DEFAULT_CHECKSUMS, DISPLAY_NAME, PROJECT_ROOT, WSL_HELPER_FILES,
+    assert_ui_exclusive, bundle_chinese, bundle_powertools, extract_zip_safely,
+    find_asar, install_lab, patch_preload_powertools, run, sha256_file, tree_sha256,
+    verified_electron_archive, write_build_info,
 )
 from bundle_context import patch_context_cap
 from bundle_linux_server import bundle_linux_server
 from bundle_login import patch_login, strip_pe_signature
+from bundle_source_check import source_asar_hash_hint, source_component_hash_hint
 from renderer_patch import patch_renderer
 
 
@@ -42,11 +46,21 @@ WINDOWS_INPUT_SHA256 = {
         "app.asar": ANTIGRAVITY_2360_ASAR_SHA256,
         "bin/language_server.exe": "a8895eeba5c358b02ef369ce239e334aa4627b2a4e95763497b5242e098ebdee",
     },
+    "2.37.0": {
+        "app.asar": ANTIGRAVITY_2370_ASAR_SHA256,
+        "bin/language_server.exe": "777e6d1cce5c93a9802d6dd47d708e330bbe1526cbc0b6a57db2b3cc0bf3023c",
+    },
+    "2.38.0": {
+        "app.asar": ANTIGRAVITY_2380_ASAR_SHA256,
+        "bin/language_server.exe": "4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4",
+    },
 }
 WINDOWS_UNPACKED_TREE_SHA256 = {
     "2.35.1": ANTIGRAVITY_UNPACKED_TREE_SHA256,
     "2.35.2": ANTIGRAVITY_UNPACKED_TREE_SHA256,
     "2.36.0": ANTIGRAVITY_UNPACKED_TREE_SHA256,
+    "2.37.0": ANTIGRAVITY_UNPACKED_TREE_SHA256,
+    "2.38.0": ANTIGRAVITY_UNPACKED_TREE_SHA256,
 }
 
 
@@ -93,18 +107,28 @@ def validate_installer(installer, version):
         raise RuntimeError(f"Installer version {product_version!r} does not match installed Antigravity {version!r}")
 
 
-def identify_verified_source(source):
-    resources = source / "resources"
-    archive_digest = sha256_file(resources / "app.asar")
+def identify_source_version(source):
+    archive = source / "resources" / "app.asar"
+    archive_digest = sha256_file(archive)
     versions = [
         version for version, hashes in WINDOWS_INPUT_SHA256.items()
         if hashes["app.asar"] == archive_digest
     ]
     if len(versions) != 1:
-        raise RuntimeError("resources\\app.asar does not match a supported official Windows x64 SHA-256")
-    version = versions[0]
+        raise RuntimeError(
+            "resources\\app.asar does not match a supported official Windows x64 SHA-256\n"
+            + source_asar_hash_hint(archive, WINDOWS_INPUT_SHA256, archive_digest)
+        )
+    return versions[0]
+
+
+def identify_verified_source(source):
+    resources = source / "resources"
+    version = identify_source_version(source)
     expected = WINDOWS_INPUT_SHA256[version]
     for relative, expected_hash in expected.items():
+        if relative == "app.asar":
+            continue
         path = resources.joinpath(*relative.split("/"))
         display_path = relative.replace("/", "\\")
         if not path.is_file():
@@ -113,7 +137,8 @@ def identify_verified_source(source):
         if actual != expected_hash:
             raise RuntimeError(
                 f"resources\\{display_path} SHA-256 mismatch: "
-                f"expected {expected_hash}, found {actual}"
+                f"expected {expected_hash}, found {actual}\n"
+                + source_component_hash_hint()
             )
     bin_dir = resources / "bin"
     key_bin_files = sorted(
@@ -136,7 +161,8 @@ def identify_verified_source(source):
     if unpacked_digest != expected_unpacked_digest:
         raise RuntimeError(
             "resources\\app.asar.unpacked SHA-256 tree mismatch: "
-            f"expected {expected_unpacked_digest}, found {unpacked_digest}"
+            f"expected {expected_unpacked_digest}, found {unpacked_digest}\n"
+            + source_component_hash_hint()
         )
     return version
 
@@ -157,7 +183,11 @@ def read_app_version(app_root):
     return package.get("version")
 
 
-def build(source, archive, checksums, output, installer=None, zh_project=None, linux_server=None, ssh=True):
+def build(
+    source, archive, checksums, output, installer=None, zh_project=None, linux_server=None, ssh=True,
+    powertools_project=None, *, wsl_helpers=True,
+):
+    assert_ui_exclusive(zh_project is not None, powertools_project is not None)
     source = source.resolve(strict=True)
     archive = archive.resolve(strict=True)
     checksums = checksums.resolve(strict=True)
@@ -166,6 +196,8 @@ def build(source, archive, checksums, output, installer=None, zh_project=None, l
         installer = installer.resolve(strict=True)
     if zh_project is not None:
         zh_project = zh_project.resolve(strict=True)
+    if powertools_project is not None:
+        powertools_project = powertools_project.resolve(strict=True)
     if linux_server is not None:
         linux_server = linux_server.resolve(strict=True)
     dist = (PROJECT_ROOT / "dist").resolve()
@@ -216,7 +248,8 @@ def build(source, archive, checksums, output, installer=None, zh_project=None, l
         (resources / "bin").mkdir(parents=True, exist_ok=True)
         shutil.copy2(original_server, resources / "bin" / "language_server.exe")
 
-        install_lab(app_root, PROJECT_ROOT / "lab", ssh=ssh)
+        wsl_nat = wsl_helpers and linux_server is not None
+        install_lab(app_root, PROJECT_ROOT / "lab", ssh=ssh, wsl_nat=wsl_nat)
         if linux_server is not None:
             bundle_linux_server(linux_server, version, resources, app_root)
         package_file = app_root / "package.json"
@@ -230,7 +263,22 @@ def build(source, archive, checksums, output, installer=None, zh_project=None, l
         renderer_source = patch_renderer(server)
         if zh_project is not None:
             bundle_chinese(zh_project, renderer_source, scratch, app_root)
+        if powertools_project is not None:
+            bundle_powertools(powertools_project, renderer_source, scratch, app_root)
+            patch_preload_powertools(app_root)
         strip_pe_signature(server)
+        write_build_info(
+            app_root,
+            antigravity_version=version,
+            platform_name="win32",
+            arch="x64",
+            electron_version=EXPECTED_ELECTRON_VERSION,
+            zh=zh_project is not None,
+            powertools=powertools_project is not None,
+            ssh=ssh,
+            wsl=wsl_nat and all((PROJECT_ROOT / "lab" / name).is_file() for name in WSL_HELPER_FILES),
+            google_import=(app_root / "dist" / "lab" / "google-oauth-client.json").is_file(),
+        )
         run(*asar, "pack", app_root, resources / "app.asar", "--unpack-dir", "node_modules/chrome-devtools-mcp")
         staged.rename(output)
     print(f"Built {output}")
@@ -248,11 +296,14 @@ def main():
         help="optional official Antigravity Windows installer whose Google LLC signature is also verified",
     )
     parser.add_argument("--zh", type=Path, help="antigravity-zh checkout whose Chinese UI is built into the copy")
+    parser.add_argument("--powertools", type=Path, help="agy-powertools checkout built into the copy (mutually exclusive with --zh)")
     parser.add_argument(
         "--linux-server", "--wsl-server", dest="linux_server", type=Path,
         help="official Linux x64 language server of the same version; enables WSL workspaces and SSH hosts",
     )
     parser.add_argument("--no-ssh", dest="ssh", action="store_false", help="build without SSH remote hosts")
+    parser.add_argument("--no-wsl-helpers", dest="wsl_helpers", action="store_false",
+                        help="do not include WSL integration helpers when bundling a server for SSH")
     arguments = parser.parse_args()
     build(
         arguments.source,
@@ -263,6 +314,8 @@ def main():
         arguments.zh,
         arguments.linux_server,
         arguments.ssh,
+        arguments.powertools,
+        wsl_helpers=arguments.wsl_helpers,
     )
 
 

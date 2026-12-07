@@ -3,14 +3,18 @@
 const { randomUUID } = require('node:crypto');
 const { usesResponses, isOfficialOpenAI } = require('./reasoning.cjs');
 
-const { normalizeBaseUrl, messagesFor, toolsFor, sseData, responseChunk, httpError, postStream, clientHeaders } = require('./provider-wire.cjs');
+const {
+  normalizeBaseUrl, messagesFor, toolsFor, sseData, responseChunk, requestProviderStream, clientHeaders, generationSession,
+} = require('./provider-wire.cjs');
+const { withProviderDetails } = require('./model-provider-error.cjs');
 const { generateResponses } = require('./responses.cjs');
+const { usageTracker } = require('./provider-usage.cjs');
 
 // `cache.systemUpdate` states, after the history, what changed in the stable system prompt
 // and tool list; a user message is the one role every provider accepts there.
 function requestFor(connection, request, reasoningEffort, cache = {}) {
   if (!connection?.model || typeof connection.model !== 'string') throw new Error('A model name is required');
-  const messages = messagesFor(request);
+  const messages = messagesFor(request, cache.historyUpdates);
   if (cache.systemUpdate) messages.push({ role: 'user', content: cache.systemUpdate });
   // Without `include_usage` most providers stream no token counts at all.
   const payload = {
@@ -21,7 +25,10 @@ function requestFor(connection, request, reasoningEffort, cache = {}) {
   const config = request.generationConfig || {};
   if (config.temperature != null) payload.temperature = config.temperature;
   if (config.topP != null) payload.top_p = config.topP;
-  if (config.maxOutputTokens != null) payload.max_tokens = config.maxOutputTokens;
+  if (config.maxOutputTokens != null) {
+    // OpenAI's reasoning models reject the older name, which other services still expect.
+    payload[isOfficialOpenAI(connection) ? 'max_completion_tokens' : 'max_tokens'] = config.maxOutputTokens;
+  }
   if (config.stopSequences?.length) payload.stop = config.stopSequences;
   if (config.responseMimeType && config.responseMimeType !== 'text/plain') {
     throw new Error('The selected provider does not support this response format');
@@ -72,26 +79,28 @@ function toolParts(calls) {
   });
 }
 
-// Cache hits are reported in the standard field, except by DeepSeek.
-function cachedTokens(usage) {
-  return usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? 0;
-}
-
-async function generate({ connection, request, signal, onChunk, reasoningEffort, cache }) {
+async function generate(options) {
+  const { connection, request, signal, onChunk, onPost, onTransportFailure, onUsage, onPhase, reasoningEffort, cache } = options;
   if (usesResponses(connection, request, reasoningEffort)) {
-    return generateResponses({ connection, request, signal, onChunk, reasoningEffort, cache });
+    return generateResponses(options);
   }
   const url = normalizeBaseUrl(connection?.baseUrl) + '/chat/completions';
   const payload = requestFor(connection, request, reasoningEffort, cache);
-  const headers = { 'content-type': 'application/json', accept: 'text/event-stream', ...clientHeaders(connection, cache?.session) };
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    ...clientHeaders(connection, generationSession(connection, cache?.session)),
+  };
   if (connection.apiKey) headers.authorization = `Bearer ${connection.apiKey}`;
-  const response = await postStream(url, {
+  return requestProviderStream(url, {
     method: 'POST', headers, body: JSON.stringify(payload), signal, redirect: 'error',
-  });
-  if (!response.ok) throw await httpError(response);
-  if (!response.body) throw new Error('The model provider returned an empty response');
+  }, { apiKey: connection.apiKey, onPost, onTransportFailure },
+  response => readCompletions(response, onChunk, onUsage, connection.apiKey, onPhase));
+}
 
+async function readCompletions(response, onChunk, onUsage, apiKey, onPhase) {
   const calls = new Map();
+  const observeUsage = usageTracker(onUsage);
   let finished = false;
   for await (const data of sseData(response.body)) {
     if (data === '[DONE]') break;
@@ -101,19 +110,30 @@ async function generate({ connection, request, signal, onChunk, reasoningEffort,
     } catch {
       throw new Error('The model provider returned invalid stream data');
     }
-    if (event.error) throw new Error('The model provider reported a stream error');
+    const usage = observeUsage(event.usage);
+    if (event.error) {
+      throw withProviderDetails(new Error('The model provider reported a stream error'), response, event, apiKey);
+    }
     const choice = event.choices?.find((item) => item.index === 0 || item.index == null);
     if (choice) {
       const delta = choice.delta || {};
       const reasoning = delta.reasoning_content ?? delta.reasoning;
       if (typeof reasoning === 'string' && reasoning) {
+        onPhase?.({ phase: 'thinking' });
         await onChunk(responseChunk([{ text: reasoning, thought: true }]));
+      }
+      if ((typeof delta.content === 'string' && delta.content) || (typeof delta.refusal === 'string' && delta.refusal)) {
+        onPhase?.({ phase: 'streaming' });
       }
       if (typeof delta.content === 'string' && delta.content) {
         await onChunk(responseChunk([{ text: delta.content }]));
       }
       if (typeof delta.refusal === 'string' && delta.refusal) {
         await onChunk(responseChunk([{ text: delta.refusal }]));
+      }
+      if (onPhase && Array.isArray(delta.tool_calls) && delta.tool_calls.length) {
+        const named = delta.tool_calls.find(fragment => typeof fragment?.function?.name === 'string' && fragment.function.name);
+        onPhase({ phase: 'tool-args', toolName: named?.function.name });
       }
       for (const fragment of delta.tool_calls || []) {
         if (!Number.isInteger(fragment.index) || fragment.index < 0) {
@@ -130,20 +150,13 @@ async function generate({ connection, request, signal, onChunk, reasoningEffort,
         if (choice.finish_reason === 'tool_calls' && !calls.size) {
           throw new Error('The model reported tool calls without returning any');
         }
-        await onChunk(responseChunk(toolParts(calls), finishReasonFor(choice.finish_reason)));
+        const finishReason = finishReasonFor(choice.finish_reason);
+        const parts = finishReason === 'STOP' ? toolParts(calls) : [];
+        await onChunk(responseChunk(parts, finishReason));
         finished = true;
       }
     }
-    if (event.usage) {
-      await onChunk({
-        usageMetadata: {
-          promptTokenCount: event.usage.prompt_tokens,
-          candidatesTokenCount: event.usage.completion_tokens,
-          totalTokenCount: event.usage.total_tokens,
-          cachedContentTokenCount: cachedTokens(event.usage),
-        },
-      });
-    }
+    if (usage) await onChunk({ usageMetadata: usage.metadata });
   }
   if (!finished) throw new Error('The model stream ended before a finish event');
   return {};

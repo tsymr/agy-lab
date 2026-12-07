@@ -29,6 +29,18 @@ test('forwardEnv appends without clobbering or duplicating entries', () => {
   assert.equal(lowercase.WSLENV, undefined);
 });
 
+test('forwardEnv leaves the existing WSL proxy configuration intact', () => {
+  const original = {
+    WslEnv: 'ONE/p:Http_Proxy/wp:TWO/u',
+    Http_Proxy: 'http://windows-proxy.test:3128',
+    http_proxy: 'http://linux-proxy.test:3128',
+  };
+  const env = { ...original };
+  forwardEnv(env);
+  forwardEnv(env);
+  assert.deepEqual(env, { ...original, WslEnv: `${original.WslEnv}:${forwarded}` });
+});
+
 test('proxyReachable is true when the command reaches the probe', async () => {
   let arrived = false;
   let cancelled = false;

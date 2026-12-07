@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { HISTORY, readMode, writeMode, applyHistoryMode, originalRunning } = require('../lab/history-sync.cjs');
+const { HISTORY, readMode, writeMode, applyHistoryMode, originalRunning, startHistory } = require('../lab/history-sync.cjs');
 
 const quiet = { info() {}, error(message) { throw new Error(message); } };
 
@@ -40,6 +40,12 @@ function replaceProject(directory, project) {
   const temporary = `${file}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify(project));
   fs.renameSync(temporary, file);
+}
+
+function linkDirectory(source, target) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.symlinkSync(source, target, process.platform === 'win32' ? 'junction' : 'dir');
+  return fs.readlinkSync(target);
 }
 
 test('defaults to separate history and rejects unknown modes', context => {
@@ -150,6 +156,112 @@ test('upgrades shared history to share complete projects and restores the Lab pr
   assert.deepEqual(readProject(originalProjects, changedInOriginal.id), changedInOriginal);
   assert.deepEqual(readProject(originalProjects, createdInLab.id), createdInLab);
   assert.deepEqual(readProject(originalProjects, createdInOriginal.id), createdInOriginal);
+});
+
+test('preserves a relative history link across startups and mode changes', context => {
+  const { root, lab, original } = fixture(context);
+  const external = path.join(root, 'external');
+  fs.mkdirSync(external);
+  fs.writeFileSync(path.join(external, 'history.db'), 'external history');
+  const target = path.join(lab, 'brain');
+  const relative = path.relative(path.dirname(target), external);
+  try {
+    fs.symlinkSync(relative, target, 'dir');
+  } catch (error) {
+    if (process.platform !== 'win32' || error.code !== 'EPERM') throw error;
+    context.skip('creating relative links requires Windows developer mode or administrator rights');
+    return;
+  }
+
+  applyHistoryMode(lab, original, 'separate', { log: quiet });
+  assert.equal(fs.readlinkSync(target), relative);
+  applyHistoryMode(lab, original, 'shared', { log: quiet });
+  applyHistoryMode(lab, original, 'shared', { log: quiet });
+  assert.equal(fs.readFileSync(path.join(`${target}.lab-local`, 'history.db'), 'utf8'), 'external history');
+  applyHistoryMode(lab, original, 'separate', { log: quiet });
+  assert.equal(fs.readlinkSync(target), relative);
+  assert.equal(fs.readFileSync(path.join(target, 'history.db'), 'utf8'), 'external history');
+});
+
+for (const dangling of [false, true]) {
+  test(`backs up and restores a ${dangling ? 'dangling' : 'user-owned'} project link`, context => {
+    const { root, lab, original, labProjects, originalProjects } = fixture(context);
+    const externalProjects = path.join(root, 'external-projects');
+    const project = { id: 'custom-project', name: 'Custom project' };
+    if (!dangling) writeProject(externalProjects, project);
+    const link = linkDirectory(externalProjects, labProjects);
+
+    applyHistoryMode(lab, original, 'separate', { log: quiet });
+    assert.equal(fs.readlinkSync(labProjects), link);
+    applyHistoryMode(lab, original, 'shared', { log: quiet });
+    assert.equal(fs.readlinkSync(`${labProjects}.lab-local`), link);
+    if (dangling) assert.deepEqual(fs.readdirSync(originalProjects), []);
+    else assert.deepEqual(readProject(originalProjects, project.id), project);
+
+    applyHistoryMode(lab, original, 'separate', { log: quiet });
+    assert.equal(fs.readlinkSync(labProjects), link);
+    assert.equal(fs.lstatSync(`${labProjects}.lab-local`, { throwIfNoEntry: false }), undefined);
+  });
+}
+
+for (const denied of ['Lab project directory', 'Lab project record', 'original projects']) {
+  test(`rolls back instead of reporting success when reading ${denied} is denied`, {
+    skip: process.platform === 'win32' || process.getuid?.() === 0,
+  }, context => {
+    const { root, lab, original, labProjects, originalProjects } = fixture(context);
+    const volume = path.join(root, 'external');
+    const externalProjects = path.join(volume, 'projects');
+    const localProject = { id: 'local', name: 'Local project' };
+    const originalProject = { id: 'original', name: 'Original project' };
+    const changes = [];
+    let deniedPath = originalProjects;
+    let localLink;
+    writeProject(originalProjects, originalProject);
+    if (denied !== 'original projects') {
+      writeProject(externalProjects, localProject);
+      localLink = linkDirectory(externalProjects, labProjects);
+      deniedPath = denied === 'Lab project directory' ? volume : path.join(externalProjects, 'local.json');
+    }
+
+    const permissions = fs.statSync(deniedPath).mode & 0o777;
+    fs.chmodSync(deniedPath, denied === 'original projects' ? 0o400 : 0);
+    try {
+      assert.throws(() => applyHistoryMode(lab, original, 'shared', {
+        log: { info: entry => changes.push(entry) },
+      }), error => {
+        assert.equal(error.cause?.code, 'EACCES');
+        return true;
+      });
+    } finally {
+      fs.chmodSync(deniedPath, permissions);
+    }
+
+    assert.deepEqual(changes, []);
+    assert.equal(fs.readFileSync(path.join(lab, 'conversations', 'l.db'), 'utf8'), 'lab');
+    assert.equal(fs.lstatSync(`${labProjects}.lab-local`, { throwIfNoEntry: false }), undefined);
+    assert.deepEqual(fs.readdirSync(originalProjects), ['original.json']);
+    if (localLink) {
+      assert.equal(fs.readlinkSync(labProjects), localLink);
+      assert.deepEqual(readProject(labProjects, localProject.id), localProject);
+    } else {
+      assert.equal(fs.lstatSync(labProjects, { throwIfNoEntry: false }), undefined);
+    }
+  });
+}
+
+test('reports an unreadable project registry on an already-shared startup', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, context => {
+  const { lab, original, originalProjects } = fixture(context);
+  applyHistoryMode(lab, original, 'shared', { log: quiet });
+  const permissions = fs.statSync(originalProjects).mode & 0o777;
+  fs.chmodSync(originalProjects, 0o400);
+  try {
+    assert.throws(() => applyHistoryMode(lab, original, 'shared', { log: quiet }),
+      error => error.cause?.code === 'EACCES');
+  } finally {
+    fs.chmodSync(originalProjects, permissions);
+  }
 });
 
 test('rolls back a partially merged project library when its link cannot be installed', context => {
@@ -270,4 +382,35 @@ test('detects the original app by its own executable only', () => {
   assert.equal(originalRunning('win32', run(0, '"Antigravity.exe","1234","Console"')), true);
   assert.equal(originalRunning('win32', run(0, 'INFO: No tasks are running')), false);
   assert.equal(originalRunning('darwin', () => ({ error: new Error('missing') })), false);
+});
+
+test('a shared setup that cannot start offers the Lab history instead of exiting on every start', context => {
+  const { root, original, originalProjects, labProjects } = fixture(context);
+  writeProject(labProjects, { id: 'lab-only', name: 'Lab' });
+  fs.mkdirSync(originalProjects, { recursive: true });
+  fs.writeFileSync(path.join(originalProjects, 'odd.json'), JSON.stringify({ id: 'different' }));
+  const userData = path.join(root, 'user-data');
+  fs.mkdirSync(userData);
+  fs.renameSync(path.join(root, 'lab-gemini'), path.join(userData, 'gemini'));
+  const prompts = [];
+  let choice = 0;
+  const dialog = { showMessageBoxSync: options => { prompts.push(options.detail); return choice; },
+    showErrorBox: (_title, message) => assert.fail(message) };
+  const start = () => startHistory({ userData, originalAppDir: original, dialog, confirmShared: () => true, log: quiet });
+
+  writeMode(userData, 'shared');
+  assert.equal(start(), undefined);
+  assert.equal(readMode(userData), 'shared');
+  choice = 1;
+  assert.equal(start(), 'separate');
+  assert.equal(readMode(userData), 'separate');
+  assert.equal(fs.readFileSync(path.join(userData, 'gemini', 'agy-lab', 'conversations', 'l.db'), 'utf8'), 'lab');
+  assert.equal(readProject(path.join(userData, 'gemini', 'config', 'projects'), 'lab-only').name, 'Lab');
+
+  fs.writeFileSync(path.join(userData, 'history-sync.json'), '');
+  assert.equal(start(), 'separate');
+  assert.match(prompts[0], /格式不符/);
+  assert.match(prompts[2], /无法读取对话记录设置/);
+  assert.equal(start(), 'separate');
+  assert.equal(prompts.length, 3);
 });

@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { mergeProjects } = require('./history-projects.cjs');
+const { sameLink } = require('./shared-config.cjs');
 
 const HISTORY = ['conversations', 'brain', 'annotations', 'chapter_titles', 'presence'];
 const MODES = ['separate', 'shared'];
@@ -23,8 +24,13 @@ function settingFile(userData) {
 function readMode(userData) {
   const file = settingFile(userData);
   if (!fs.existsSync(file)) return 'separate';
-  const { mode } = JSON.parse(fs.readFileSync(file, 'utf8'));
-  return MODES.includes(mode) ? mode : 'separate';
+  let setting;
+  try {
+    setting = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    throw new Error(`无法读取对话记录设置 ${file}：${error.message}`, { cause: error });
+  }
+  return MODES.includes(setting?.mode) ? setting.mode : 'separate';
 }
 
 // The language server keeps the history open, so a new mode applies on the next start.
@@ -48,25 +54,30 @@ function prepareChanges(labAppDir, originalAppDir, mode, staging, platform) {
   for (const { rel, target, source } of entries) {
     const current = fs.lstatSync(target, { throwIfNoEntry: false });
     const backup = `${target}.lab-local`;
-    const savedLink = path.join(staging, `${rel}.previous`);
+    const isShared = current?.isSymbolicLink() && sameLink(target, source, platform);
     if (mode === 'separate') {
+      if (current && !isShared) continue;
       const replacement = fs.lstatSync(backup, { throwIfNoEntry: false }) ? backup : null;
-      if (current?.isSymbolicLink() || (!current && replacement)) {
-        changes.push({ rel, target, previous: current ? savedLink : null, replacement, backup });
+      if (isShared || replacement) {
+        const previous = isShared ? path.join(staging, `${rel}.previous`) : null;
+        changes.push({ rel, target, previous, replacement, backup });
       }
       continue;
     }
     fs.mkdirSync(source, { recursive: true });
-    if (current?.isSymbolicLink() &&
-        path.resolve(path.dirname(target), fs.readlinkSync(target)) === path.resolve(source)) continue;
-    if (current && !current.isSymbolicLink() && fs.lstatSync(backup, { throwIfNoEntry: false })) {
+    if (rel === 'projects') {
+      // Opening "/." checks both listing and traversal, including an already-shared registry.
+      fs.opendirSync(source + path.sep + '.').closeSync();
+    }
+    if (isShared) continue;
+    if (current && fs.lstatSync(backup, { throwIfNoEntry: false })) {
       throw new Error(`无法保留 ${target}：${backup} 已存在。`);
     }
     const replacement = path.join(staging, `${rel}.link`);
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.symlinkSync(source, replacement, platform === 'win32' ? 'junction' : 'dir');
-    changes.push({ rel, target, previous: current ? (current.isSymbolicLink() ? savedLink : backup) : null,
-      replacement, backup, source });
+    fs.symlinkSync(path.resolve(source), replacement, platform === 'win32' ? 'junction' : 'dir');
+    // Keep the backup beside the original entry so relative user links still resolve there.
+    changes.push({ rel, target, previous: current ? backup : null, replacement, backup, source });
   }
   return changes;
 }
@@ -101,8 +112,11 @@ function applyHistoryMode(labAppDir, originalAppDir, mode, { platform = process.
         fs.renameSync(change.target, change.previous);
         change.moved = true;
       }
-      if (mode === 'shared' && change.rel === 'projects' && fs.existsSync(change.backup)) {
-        mergeProjects(change.backup, change.source, addedProjects);
+      if (mode === 'shared' && change.rel === 'projects') {
+        // A missing or dangling backup has no projects to merge; access errors must roll back.
+        if (fs.statSync(change.backup, { throwIfNoEntry: false })) {
+          mergeProjects(change.backup, change.source, addedProjects);
+        }
       }
       if (change.replacement) {
         fs.renameSync(change.replacement, change.target);
@@ -149,4 +163,52 @@ function confirmSharedStartup(dialog) {
   }) === 1;
 }
 
-module.exports = { HISTORY, readMode, writeMode, applyHistoryMode, originalRunning, confirmSharedStartup };
+// Applies the saved mode before the language server starts. Returns the active mode, or undefined
+// when Lab should exit. A shared setup that cannot start offers the Lab's own history instead,
+// since the setting is otherwise reachable only from inside the app.
+function prepareHistory({ userData, originalAppDir, dialog, confirmShared = confirmSharedStartup, log = console }) {
+  const labAppDir = path.join(userData, 'gemini', 'agy-lab');
+  let mode;
+  let failure;
+  try {
+    mode = readMode(userData);
+    if (mode === 'shared' && !confirmShared(dialog)) return undefined;
+    applyHistoryMode(labAppDir, originalAppDir, mode, { log });
+    return mode;
+  } catch (error) {
+    failure = error;
+  }
+  if (mode === 'separate') {
+    dialog.showErrorBox('AGY Lab 无法启动', failure.message);
+    return undefined;
+  }
+  const choice = dialog.showMessageBoxSync({
+    type: 'error', buttons: ['退出 Lab', '改用独立记录'], defaultId: 0, cancelId: 0,
+    message: '无法准备对话记录',
+    detail: `${failure.message}\n\n「改用独立记录」会停止与原版同步并恢复 Lab 自己的对话和项目，不更改原版的数据。`,
+  });
+  if (choice !== 1) return undefined;
+  try {
+    applyHistoryMode(labAppDir, originalAppDir, 'separate', { log });
+    return writeMode(userData, 'separate');
+  } catch (error) {
+    dialog.showErrorBox('AGY Lab 无法启动', error.message);
+    return undefined;
+  }
+}
+
+let active;
+
+function startHistory(options) {
+  active = prepareHistory(options);
+  return active;
+}
+
+// The mode this run started with. A saved change waits for the next start, also in WSL distros.
+function activeMode() {
+  return active;
+}
+
+module.exports = {
+  HISTORY, readMode, writeMode, applyHistoryMode, startHistory, activeMode, originalRunning, confirmSharedStartup,
+};

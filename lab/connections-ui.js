@@ -12,16 +12,23 @@ const selectedModels = new Set();
 const activeAccount = () => accounts.find(account => account.active);
 const accountName = account => account.account?.email || account.account?.name || 'ChatGPT 账号';
 
+function cleanError(error) {
+  return error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+}
+
 function reportError(error) {
-  $('status').textContent = error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+  $('status').textContent = cleanError(error);
 }
 
 function updateControls() {
   $('googleAccounts').querySelectorAll('button').forEach(control => { control.disabled = busy; });
   $('googleAdd').disabled = busy;
-  $('googleImport').querySelectorAll('input, button').forEach(control => { control.disabled = busy; });
   $('googleImportOpen').disabled = busy;
+  $('googleImport').querySelectorAll('button, textarea, select, input[type="file"]').forEach(control => { control.disabled = busy; });
+  $('googleBackupRows').inert = busy;
   $('historyMode').disabled = busy;
+  $('proxySettings').inert = busy;
+  $('mcpSettings').inert = busy;
   $('baseUrl').disabled = busy || sourceMode !== 'custom';
   $('apiKey').disabled = busy || sourceMode !== 'custom';
   $('fetchModels').disabled = busy || (sourceMode === 'siwc' && !activeAccount()?.sharing);
@@ -29,6 +36,10 @@ function updateControls() {
   $('siwcCancel').hidden = !signingIn;
   $('siwcModels').disabled = busy || !activeAccount()?.sharing;
   $('siwcAccounts').querySelectorAll('button').forEach(control => { control.disabled = busy; });
+  const quotaBusy = busy || Boolean(window.siwcQuotaUi?.isRefreshing?.());
+  if ($('siwcQuotaRefresh')) $('siwcQuotaRefresh').disabled = quotaBusy;
+  if ($('siwcUsageLink')) $('siwcUsageLink').disabled = busy;
+  if ($('siwcCodexBridge')) $('siwcCodexBridge').disabled = quotaBusy;
   $('newSource').hidden = sourceMode === 'custom';
   $('newSource').disabled = busy;
   $('picker').hidden = !availableModels.length;
@@ -90,15 +101,15 @@ function sourceInput() {
     : { baseUrl: $('baseUrl').value, apiKey: $('apiKey').value };
 }
 
-async function runBusy(message, operation) {
+async function runBusy(message, operation, status = $('status')) {
   if (busy) return;
   busy = true;
   updateControls();
-  $('status').textContent = message;
+  status.textContent = message;
   try {
     await operation();
   } catch (error) {
-    reportError(error);
+    status.textContent = cleanError(error);
   } finally {
     busy = false;
     updateControls();
@@ -132,7 +143,7 @@ function contextField(row) {
 // Picks the request format of a compatible provider; it applies from the next request.
 function wireApiField(row) {
   const select = document.createElement('select');
-  select.className = 'wire';
+  select.className = 'choice';
   select.title = '接口格式';
   select.disabled = busy;
   for (const [value, label] of [['chat', 'Chat'], ['responses', 'Responses']]) {
@@ -147,6 +158,57 @@ function wireApiField(row) {
     }
   });
   return select;
+}
+
+// Chooses whether a model is also listed in the conversation picker, or only as an Orchestrator role.
+function placementField(row) {
+  const select = document.createElement('select');
+  select.className = 'choice';
+  select.title = '显示位置，重启 Lab 后生效';
+  select.disabled = busy;
+  select.append(new Option('对话与编排', 'all'), new Option('仅编排', 'orchestrator'));
+  select.value = row.orchestratorOnly ? 'orchestrator' : 'all';
+  select.onchange = () => runBusy('正在保存…', async () => {
+    const orchestratorOnly = select.value === 'orchestrator';
+    try {
+      await api.setOrchestratorOnly(row.id, orchestratorOnly);
+      $('status').textContent = `重启 Lab 后，${row.model} ${orchestratorOnly ? '只在 Orchestrator 中可选' : '在对话和 Orchestrator 中都可选'}。`;
+    } finally {
+      await renderConnections();
+    }
+  });
+  return select;
+}
+
+function subscriptionSpeedField(row, speed, test) {
+  const field = document.createElement('div');
+  const label = document.createElement('label');
+  const box = document.createElement('input');
+  const testSpeed = button(`测试 ${speed.label}`, () => test(speed.id));
+  const caption = `同时提供 ${speed.label} 版`;
+  field.className = 'subscription-speed';
+  label.className = 'check';
+  label.title = `选用 ${speed.label} 版可能消耗更多订阅额度`;
+  box.type = 'checkbox';
+  box.checked = speed.enabled;
+  box.disabled = busy;
+  box.setAttribute('aria-label', `${row.model}：${caption}`);
+  testSpeed.hidden = !speed.enabled;
+  testSpeed.title = `发送一次 ${speed.label} 请求，检查服务端是否接受并查看返回档位`;
+  box.onchange = () => runBusy('正在保存…', async () => {
+    const enabled = box.checked;
+    try {
+      await api.setSubscriptionSpeed(row.id, speed.id, enabled);
+    } catch (error) {
+      box.checked = !enabled;
+      throw error;
+    }
+    testSpeed.hidden = !enabled;
+    $('status').textContent = `重启 Lab 后，模型选择器和 Orchestrator 将${enabled ? '显示' : '隐藏'} ${row.model} 的 ${speed.label} 版。`;
+  });
+  label.append(box, caption);
+  field.append(label, testSpeed);
+  return field;
 }
 
 const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -240,6 +302,12 @@ async function renderConnections() {
     name.textContent = row.model;
     address.textContent = row.authType === 'siwc' ? `ChatGPT 订阅 · ${row.baseUrl}` : row.baseUrl;
     title.append(name, address);
+    if (row.skippedModels?.length) {
+      const warning = document.createElement('div');
+      warning.className = 'slot-warning';
+      warning.textContent = '目录已满，本次未加载：' + row.skippedModels.join('、');
+      title.append(warning);
+    }
     const add = button('获取模型', () => useSavedSource(row));
     const test = mode => runBusy('正在测试 ' + row.model + '…', async () => {
       const result = await api.test(row.id, mode).finally(() => { if (row.authType === 'siwc') return refreshAccounts(); });
@@ -258,17 +326,33 @@ async function renderConnections() {
       $('status').textContent = '已移除 ' + row.model;
       await renderConnections();
     }), 'quiet danger');
-    item.append(title);
-    if (row.wireApiChoosable) item.append(wireApiField(row));
-    item.append(effortsField(row), contextField(row), add, chat, tools, remove);
+    const header = document.createElement('div');
+    const controls = document.createElement('div');
+    const actions = document.createElement('div');
+    header.className = 'model-header';
+    controls.className = 'model-controls';
+    actions.className = 'model-actions';
+    header.append(title, remove);
+    actions.append(add, chat, tools);
+    for (const speed of row.speedOptions || []) controls.append(subscriptionSpeedField(row, speed, test));
+    if (row.wireApiChoosable) controls.append(wireApiField(row));
+    controls.append(placementField(row), effortsField(row), contextField(row), actions);
+    item.append(header, controls);
     $('list').append(item);
   }
+}
+
+function accountState({ status, sharing }) {
+  if (status === 'unreadable') return '登录文件无法读取，请移除后重新添加';
+  if (status !== 'connected') return '登录已失效';
+  return sharing ? '已授权订阅共享' : '已登录，未授权订阅共享';
 }
 
 function renderAccounts(next) {
   accounts = next;
   $('siwcAccounts').replaceChildren(...accounts.map(account => {
     const item = document.createElement('li');
+    item.dataset.accountId = account.id;
     const title = document.createElement('div');
     const name = document.createElement('div');
     const address = document.createElement('div');
@@ -282,8 +366,7 @@ function renderAccounts(next) {
       name.append(current);
     }
     name.append(document.createTextNode(accountName(account)));
-    address.textContent = account.status === 'connected'
-      ? (account.sharing ? '已授权订阅共享' : '已登录，未授权订阅共享') : '登录已失效';
+    address.textContent = accountState(account);
     title.append(name, address);
     item.append(title);
     if (!account.active) item.append(button('切换', () => runBusy('正在切换账号…', async () => {
@@ -291,8 +374,10 @@ function renderAccounts(next) {
       if (sourceMode === 'siwc') clearModels();
       $('status').textContent = `已切换到 ${accountName(account)}，后续请求使用该账号。`;
     })));
-    item.append(button(account.status === 'connected' ? '重新授权' : '重新登录',
-      () => signIn(() => api.siwcSignIn(account.id, account.status === 'connected'))));
+    if (account.status !== 'unreadable') {
+      item.append(button(account.status === 'connected' ? '重新授权' : '重新登录',
+        () => signIn(() => api.siwcSignIn(account.id, account.status === 'connected'))));
+    }
     item.append(button('移除', () => runBusy('正在移除 ChatGPT 账号…', async () => {
       const result = await api.siwcRemove(account.id);
       renderAccounts(result.accounts);
@@ -303,6 +388,7 @@ function renderAccounts(next) {
   }));
   $('siwcEmpty').hidden = accounts.length > 0;
   $('siwcAdd').textContent = accounts.length ? '添加 ChatGPT 账号' : 'Sign in with ChatGPT';
+  window.siwcQuotaUi?.decorateAccounts();
   updateControls();
 }
 async function refreshAccounts() {

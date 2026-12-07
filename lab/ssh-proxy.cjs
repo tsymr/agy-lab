@@ -34,7 +34,7 @@ function reply(response, status, message) {
   response.end(JSON.stringify({ error: { code: status, message } }));
 }
 
-// `handle` resolves to the model proxy's request handler (cloud-proxy.cjs).
+// `handle` resolves to the model proxy's request handler (cloud-desktop.cjs).
 function createGate({ store, handle }) {
   const checks = new Map();
   let listening;
@@ -175,7 +175,7 @@ function sshProxy() {
   if (shared) return shared;
   const path = require('node:path');
   const { app, dialog, safeStorage } = require('electron');
-  const { sharedProxy } = require('./cloud-proxy.cjs');
+  const { sharedProxy } = require('./cloud-desktop.cjs');
   const { LS_CLOUD_CODE_ENDPOINT } = require('../lsDefaults');
   const store = new ForwardStore({
     file: path.join(app.getPath('userData'), 'ssh-forwards.json'),
@@ -224,7 +224,6 @@ module.exports = {
   UNKNOWN_STATUS,
   createGate,
   createSshProxy,
-  proxyToken,
   prepare: (hostId, route, existing) => sshProxy().prepare(hostId, route, existing),
   statusLine: (hostId, text, lab, route) => sshProxy().statusLine(hostId, text, lab, route),
 };

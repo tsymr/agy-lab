@@ -1,0 +1,147 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { configDirectory, initializeCliConfig, openCliConnections, setCliSpeedMode } = require('../lab/cli-config.cjs');
+const { variantsFor } = require('../lab/native-models.cjs');
+
+function directory(context) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lab-cli-config-'));
+  context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function writeConnections(directory, rows) {
+  fs.writeFileSync(path.join(directory, 'connections.json'), JSON.stringify(rows));
+}
+
+test('initializes an independent editable example without overwriting it', async context => {
+  const dir = path.join(directory(context), 'settings');
+  assert.equal(configDirectory({ AGY_LAB_CLI_HOME: dir }), dir);
+  const file = initializeCliConfig(dir);
+  assert.equal(file, path.join(dir, 'connections.json'));
+  const original = fs.readFileSync(file, 'utf8');
+  const connections = openCliConnections(dir, {});
+  assert.equal(connections.listConnections()[0].id, 'example');
+  await assert.rejects(connections.getConnection('example'), /AGY_LAB_MODEL_API_KEY/);
+  assert.throws(() => initializeCliConfig(dir), /配置文件已存在/);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o077, 0);
+});
+
+test('resolves only the selected provider credential and preserves independent models', async context => {
+  const dir = directory(context);
+  const env = { WORK_KEY: 'local-test-key' };
+  writeConnections(dir, [
+    {
+      id: 'work', label: 'Work model', model: 'vendor/example', baseUrl: 'http://example.test/v1/',
+      apiKeyEnv: 'WORK_KEY', wireApi: 'responses', contextTokens: 128000,
+      effortOverride: ['low', 'high'],
+    },
+    { id: 'local', model: 'local-model', baseUrl: 'http://127.0.0.1:1234/v1', effortOverride: [] },
+    { id: 'other', model: 'missing-key', baseUrl: 'https://example.test/v1', apiKeyEnv: 'OTHER_KEY' },
+  ]);
+  const connections = openCliConnections(dir, env);
+  const rows = connections.listConnections();
+  assert.deepEqual(rows[0], {
+    id: 'work', label: 'Work model', model: 'vendor/example', baseUrl: 'http://example.test/v1',
+    wireApi: 'responses', contextTokens: 128000, effortOverride: ['low', 'high'],
+  });
+  assert.deepEqual(connections.credentialEnvNames(), ['WORK_KEY', 'OTHER_KEY']);
+  assert.equal((await connections.getConnection('work')).apiKey, 'local-test-key');
+  assert.equal((await connections.getConnection('local')).apiKey, '');
+  await assert.rejects(connections.getConnection('other'), /OTHER_KEY/);
+  assert.doesNotMatch(JSON.stringify(rows), /local-test-key/);
+  assert.equal(variantsFor(rows[0])[0].id, 'agy-ext-work-low');
+  assert.equal(variantsFor(rows[1])[0].id, 'agy-ext-local');
+});
+
+test('reports invalid connection data and preserves a missing configuration', context => {
+  const dir = directory(context);
+  assert.deepEqual(openCliConnections(dir, {}).listConnections(), []);
+  const row = { id: 'model', model: 'example', baseUrl: 'https://example.test/v1' };
+  const invalid = [
+    [[row, row], /id 不能重复/],
+    [[{ ...row, id: 'too-long-model-name' }], /小写字母或数字/],
+    [[{ ...row, baseUrl: 'ftp://example.test/v1' }], /HTTP 或 HTTPS/],
+    [[{ ...row, apiKey: 'test' }], /不支持的字段 apiKey/],
+    [[{ ...row, apiKeyEnv: 'BAD-ENV' }], /环境变量名/],
+    [[{ ...row, wireApi: 'messages' }], /只支持 chat 或 responses/],
+    [[{ ...row, contextTokens: 100 }], /8000 至 10000000/],
+    [[{ ...row, effortOverride: ['high', 'high'] }], /推理档位/],
+    [[{ ...row, reasoningEfforts: ['huge'] }], /推理档位/],
+    [[{ ...row, auth: 'google' }], /只支持 chatgpt/],
+    [[{ ...row, auth: 'chatgpt' }], /不能设置 baseUrl/],
+    [[{ id: 'sub', model: 'gpt', auth: 'chatgpt', apiKeyEnv: 'KEY' }], /不能设置 apiKeyEnv/],
+    [[{ ...row, fastMode: true }], /fastMode 仅适用于 ChatGPT 订阅/],
+    [[{ id: 'sub', model: 'gpt', auth: 'chatgpt', fastMode: 'true' }], /fastMode 需为 true 或 false/],
+    [[{ ...row, ultraFastMode: false }], /ultraFastMode 仅适用于 ChatGPT 订阅/],
+    [[{ id: 'sub', model: 'gpt', auth: 'chatgpt', ultraFastMode: 'true' }], /ultraFastMode 需为 true 或 false/],
+  ];
+  for (const [rows, message] of invalid) {
+    writeConnections(dir, rows);
+    assert.throws(() => openCliConnections(dir, {}), message);
+  }
+  fs.writeFileSync(path.join(dir, 'connections.json'), '{ broken json');
+  assert.throws(() => openCliConnections(dir, {}), /不是有效的 JSON/);
+});
+
+test('subscription connections take the signed-in token and never an environment key', async context => {
+  const dir = directory(context);
+  writeConnections(dir, [{ id: 'sub', model: 'gpt-6.2', auth: 'chatgpt', reasoningEfforts: ['low', 'high'] }]);
+  const signal = new AbortController().signal;
+  const connections = openCliConnections(dir, {}, {
+    chatgptToken: async current => {
+      assert.equal(current, signal);
+      return 'test-subscription-token';
+    },
+  });
+  const [row] = connections.listConnections();
+  assert.equal(row.authType, 'siwc');
+  assert.equal(row.baseUrl, 'https://api.openai.com/v1');
+  assert.deepEqual(connections.credentialEnvNames(), []);
+  assert.equal((await connections.getConnection('sub', signal)).apiKey, 'test-subscription-token');
+  assert.deepEqual(variantsFor(row).map(variant => variant.id), ['agy-ext-sub-low', 'agy-ext-sub-high']);
+  await assert.rejects(openCliConnections(dir, {}).getConnection('sub'), /ChatGPT 订阅不可用/);
+});
+
+test('sets subscription speeds independently for subsequent CLI sessions', async context => {
+  const dir = directory(context);
+  const sub = { id: 'sub', model: 'gpt-6-luna', auth: 'chatgpt', effortOverride: ['high'] };
+  const sibling = { id: 'other', model: 'gpt-6-sol', auth: 'chatgpt', fastMode: false, ultraFastMode: false };
+  const compatible = { id: 'api', model: 'gpt-6-luna', baseUrl: 'https://api.openai.com/v1' };
+  writeConnections(dir, [sub, sibling, compatible]);
+  const open = () => openCliConnections(dir, {}, { chatgptToken: async () => 'test-subscription-token' });
+  const current = open();
+  const modes = ({ fastMode, ultraFastMode }) => [fastMode, ultraFastMode];
+  assert.deepEqual(current.listConnections().map(modes), [[undefined, undefined], [undefined, undefined], [undefined, undefined]]);
+
+  await assert.rejects(setCliSpeedMode(dir, 'api', 'ultraFastMode', true), /仅适用于 ChatGPT 订阅/);
+  await setCliSpeedMode(dir, 'sub', 'fastMode', true);
+  await setCliSpeedMode(dir, 'sub', 'ultraFastMode', true);
+  const next = open();
+  assert.deepEqual(modes(await next.getConnection('sub')), [true, true]);
+  assert.deepEqual(modes(current.listConnections()[0]), [undefined, undefined]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'connections.json'), 'utf8')), [
+    { ...sub, fastMode: true, ultraFastMode: true }, sibling, compatible,
+  ]);
+
+  await setCliSpeedMode(dir, 'sub', 'fastMode', false);
+  assert.deepEqual(modes(await open().getConnection('sub')), [undefined, true]);
+  await setCliSpeedMode(dir, 'sub', 'ultraFastMode', false);
+  assert.deepEqual(modes(await open().getConnection('sub')), [undefined, undefined]);
+});
+
+test('the CLI shows only reasoning levels its model picker folds into one family', context => {
+  const dir = directory(context);
+  writeConnections(dir, [
+    { id: 'luna', model: 'gpt-6.2-luna', baseUrl: 'https://api.openai.com/v1', reasoningEfforts: ['none', 'minimal', 'low', 'high'] },
+    { id: 'plain', model: 'local', baseUrl: 'http://127.0.0.1:1/v1', effortOverride: ['high'] },
+  ]);
+  const [luna, plain] = openCliConnections(dir, {}).listConnections();
+  assert.deepEqual(variantsFor(luna).map(variant => variant.id), ['agy-ext-luna-low', 'agy-ext-luna-high']);
+  assert.deepEqual(plain.effortOverride, ['high']);
+});

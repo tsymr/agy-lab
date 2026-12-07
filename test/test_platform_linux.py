@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import hashlib
 import json
 import stat
@@ -14,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import build_app  # noqa: E402
 from bundle_base import extract_zip_safely, patch_main  # noqa: E402
 from bundle_linux_server import LINUX_X64_SERVER_SHA256  # noqa: E402
+from package_installer import package_installer  # noqa: E402
+from bundled_resources import MANIFEST, SSH_SERVER, ZH_ROOT  # noqa: E402
 from platform_linux import LINUX_APP_SHA256, identify_verified_source  # noqa: E402
 
 
@@ -40,6 +43,83 @@ class BuildDispatchTest(unittest.TestCase):
                     main.assert_called_once_with()
 
 
+class InstallerPackageTest(unittest.TestCase):
+    def test_packages_the_installer(self):
+        client = {"client_id": "fixture-client", "client_secret": "fixture-secret"}
+        prefix = "Antigravity-Lab-Installer/"
+        config_name = prefix + "build/source/google-oauth-client.json"
+        with tempfile.TemporaryDirectory() as temporary:
+            default = Path(temporary) / "installer.zip"
+            package_installer(default)
+            with zipfile.ZipFile(default) as archive:
+                names = set(archive.namelist())
+            self.assertIn(prefix + "Install.command", names)
+            self.assertIn(prefix + "scripts/install.py", names)
+            self.assertNotIn(config_name, names)
+            self.assertNotIn(prefix + "lab/google-oauth-client.json", names)
+
+            optional = Path(temporary) / "installer-google-import.zip"
+            with patch("package_installer.read_google_oauth_client", return_value=client):
+                package_installer(optional, google_import=True)
+            with zipfile.ZipFile(optional) as archive:
+                names = set(archive.namelist())
+                config = json.loads(archive.read(config_name))
+            self.assertEqual(config, {"installed": client})
+            self.assertNotIn(prefix + "lab/google-oauth-client.json", names)
+
+    def test_embeds_ssh_server_and_chinese_resources(self):
+        prefix = "Antigravity-Lab-Installer/"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            server = root / "language_server-linux-x64"
+            server.write_bytes(b"fake linux server")
+            zh = root / "antigravity-zh"
+            for name in ("src", "runtime", "locales"):
+                (zh / name).mkdir(parents=True)
+            (zh / "src" / "runtime-script.mjs").write_text("// runtime")
+            (zh / "runtime" / "translator.js").write_text("// translator")
+            (zh / "locales" / "desktop-0.json").write_text("[]")
+            output = root / "installer.zip"
+            with patch("package_installer.ssh_server_version", return_value="2.36.0"):
+                package_installer(output, ssh_server=server, zh_project=zh)
+            with zipfile.ZipFile(output) as archive:
+                names = set(archive.namelist())
+                manifest = json.loads(archive.read(prefix + MANIFEST.as_posix()))
+            self.assertIn(prefix + SSH_SERVER.as_posix(), names)
+            self.assertIn(prefix + "lab/wsl-nat.cjs", names)
+            self.assertIn(prefix + "lab/wsl-http-peer.py", names)
+            self.assertIn(prefix + "lab/wsl-history.py", names)
+            self.assertIn(prefix + "lab/wsl-mcp.py", names)
+            self.assertIn((prefix + ZH_ROOT.as_posix()) + "/src/runtime-script.mjs", names)
+            self.assertIn((prefix + ZH_ROOT.as_posix()) + "/runtime/translator.js", names)
+            self.assertIn((prefix + ZH_ROOT.as_posix()) + "/locales/desktop-0.json", names)
+            self.assertEqual(manifest, {"ssh_server_version": "2.36.0"})
+
+
+    def test_slim_package_omits_ssh_but_keeps_chinese(self):
+        prefix = "Antigravity-Lab-Installer/"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            zh = root / "antigravity-zh"
+            for name in ("src", "runtime", "locales"):
+                (zh / name).mkdir(parents=True)
+            (zh / "src" / "runtime-script.mjs").write_text("// runtime")
+            (zh / "runtime" / "translator.js").write_text("// translator")
+            (zh / "locales" / "desktop-0.json").write_text("[]")
+            output = root / "installer.zip"
+            package_installer(output, ssh=False, zh_project=zh)
+            with zipfile.ZipFile(output) as archive:
+                names = set(archive.namelist())
+                manifest = json.loads(archive.read(prefix + MANIFEST.as_posix()))
+            self.assertNotIn(prefix + SSH_SERVER.as_posix(), names)
+            self.assertNotIn(prefix + "lab/wsl-nat.cjs", names)
+            self.assertNotIn(prefix + "lab/wsl-http-peer.py", names)
+            self.assertNotIn(prefix + "lab/wsl-history.py", names)
+            self.assertNotIn(prefix + "lab/wsl-mcp.py", names)
+            self.assertIn((prefix + ZH_ROOT.as_posix()) + "/src/runtime-script.mjs", names)
+            self.assertEqual(manifest, {"ssh_disabled": True})
+
+
 class DesktopMainPatchTest(unittest.TestCase):
     def test_linux_owns_protocol_registration_but_reuses_upstream_uri_dispatch(self):
         original = """\"use strict\";
@@ -59,6 +139,19 @@ electron_1.app.on('second-instance', (_event, commandLine) => {
     const url = commandLine.find((arg) => arg.startsWith(`${PROTOCOL}://`));
     handleDeepLink(url);
 });
+// LS_FAILURE_BEGIN
+async function failedLanguageServer(err, HEADLESS) {
+        const msg = err.message;
+        if (HEADLESS) {
+            console.error('Startup failed:', msg);
+        }
+        else {
+            await electron_1.dialog.showErrorBox('Startup failed', msg);
+        }
+        electron_1.app.quit();
+        return;
+}
+// LS_FAILURE_END
         });
         // The app menu bar isn't reachable on Windows (hidden title bar), so"""
         with tempfile.TemporaryDirectory() as temporary:
@@ -87,8 +180,9 @@ electron_1.app.on('second-instance', (_event, commandLine) => {
                     script = r"""
 const fs = require('node:fs');
 const vm = require('node:vm');
-const source = fs.readFileSync(process.argv[1], 'utf8').split('// RUN_REST')[0] +
-  "\nevents.push('start-language-server');";
+const patched = fs.readFileSync(process.argv[1], 'utf8');
+const source = patched.split('// RUN_REST')[0] + "\nevents.push('start-language-server');";
+const failureHandler = patched.split('// LS_FAILURE_BEGIN')[1].split('// LS_FAILURE_END')[0];
 function run(hasLock, fail) {
   const events = [];
   const exit = Symbol('exit');
@@ -122,31 +216,64 @@ function run(hasLock, fail) {
   if (ready) { events.push('ready'); ready(); }
   return events;
 }
-process.stdout.write(JSON.stringify([run(false, false), run(true, false), run(true, true)]));
+async function failedLanguageServer(code, headless) {
+  const events = [];
+  const context = {
+    err: { code, message: 'fixture failure' }, headless,
+    hasStartedMainApplication: false,
+    require: () => ({ openProxyRecovery: message => events.push('recovery:' + message) }),
+    electron_1: {
+      app: { quit: () => events.push('quit') },
+      dialog: { showErrorBox: (title, message) => events.push('dialog:' + message) },
+    },
+    console: { error: () => events.push('error') },
+  };
+  await vm.runInNewContext(failureHandler + '\nfailedLanguageServer(err, headless);', context);
+  return events;
+}
+(async () => {
+  const conflict = 'AGY_LAB_PROXY_ROUTE_CONFLICT';
+  const events = [run(false, false), run(true, false), run(true, true)];
+  events.push(await failedLanguageServer(conflict, false), await failedLanguageServer(conflict, true),
+    await failedLanguageServer('unrelated', false));
+  process.stdout.write(JSON.stringify(events));
+})().catch(error => { console.error(error); process.exitCode = 1; });
 """
                     result = subprocess.run(["node", "-e", script, str(main)], check=True, capture_output=True, text=True)
                     self.assertEqual(json.loads(result.stdout), [
                         ["lock", "quit", "exit:0"],
                         ["lock", "init", "start-language-server"],
                         ["lock", "init", "error", "once:ready", "ready", "dialog:fixture failure", "app.exit:1"],
+                        ["recovery:fixture failure"],
+                        ["error", "quit"],
+                        ["dialog:fixture failure", "quit"],
                     ])
+
+            legacy = original.replace("console.error('Startup failed:', msg);", "console.error(msg);")
+            main.write_text(legacy, encoding="utf-8")
+            patch_main(app)
+            patched = main.read_text(encoding="utf-8")
+            self.assertNotIn("openProxyRecovery", patched)
+            self.assertIn("await electron_1.dialog.showErrorBox('Startup failed', msg);", patched)
 
 
 class LinuxSourceTest(unittest.TestCase):
     def setUp(self):
-        self.source = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        self.source = Path(contexts.enter_context(tempfile.TemporaryDirectory()))
         (self.source / "antigravity").touch()
         self.archive = self.write("app.asar", b"official archive")
         self.server = self.write("bin/language_server", b"official server")
         self.unpacked = self.write("app.asar.unpacked/assets/data.bin", b"official asset")
-        self.enterContext(patch("platform_linux.LINUX_APP_SHA256", {
+        contexts.enter_context(patch("platform_linux.LINUX_APP_SHA256", {
             "2.36.0": hashlib.sha256(self.archive.read_bytes()).hexdigest(),
         }))
-        self.enterContext(patch("platform_linux.LINUX_X64_SERVER_SHA256", {
+        contexts.enter_context(patch("platform_linux.LINUX_X64_SERVER_SHA256", {
             "2.36.0": hashlib.sha256(self.server.read_bytes()).hexdigest(),
         }))
         tree_stream = b"assets/data.bin\0" + hashlib.sha256(self.unpacked.read_bytes()).digest()
-        self.enterContext(patch("platform_linux.ANTIGRAVITY_UNPACKED_TREE_SHA256", hashlib.sha256(tree_stream).hexdigest()))
+        contexts.enter_context(patch("platform_linux.ANTIGRAVITY_UNPACKED_TREE_SHA256", hashlib.sha256(tree_stream).hexdigest()))
 
     def write(self, relative, data):
         path = self.source / "resources" / relative
@@ -164,18 +291,22 @@ class LinuxSourceTest(unittest.TestCase):
 
     def test_rejects_changed_language_server(self):
         self.server.write_bytes(b"tampered")
-        with self.assertRaisesRegex(RuntimeError, "language_server SHA-256 mismatch"):
+        with self.assertRaisesRegex(RuntimeError, "language_server SHA-256 mismatch") as failed:
             identify_verified_source(self.source)
+        self.assertIn("重新下载受支持的原版 Antigravity", str(failed.exception))
+        self.assertIn("不要删除用户数据", str(failed.exception))
 
     def test_rejects_changed_unpacked_tree(self):
         self.unpacked.write_bytes(b"tampered")
-        with self.assertRaisesRegex(RuntimeError, r"app\.asar\.unpacked SHA-256 tree mismatch"):
+        with self.assertRaisesRegex(RuntimeError, r"app\.asar\.unpacked SHA-256 tree mismatch") as failed:
             identify_verified_source(self.source)
+        self.assertIn("重新下载受支持的原版 Antigravity", str(failed.exception))
+        self.assertIn("不要删除用户数据", str(failed.exception))
 
 
 class LinuxVersionAndArchiveTest(unittest.TestCase):
     def test_registered_app_versions_are_supported_by_the_shared_elf_patch(self):
-        self.assertEqual(set(LINUX_APP_SHA256), {"2.36.0"})
+        self.assertEqual(set(LINUX_APP_SHA256), {"2.36.0", "2.37.0", "2.38.0"})
         self.assertLessEqual(set(LINUX_APP_SHA256), set(LINUX_X64_SERVER_SHA256))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Unix executable modes")
